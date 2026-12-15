@@ -564,8 +564,14 @@ impl Server {
         let text = doc.text.clone();
         let offset = doc.offset(pos);
         let word = crate::text::word_at(text.as_bytes(), offset)?;
-        let name = text.as_bytes()[word].to_vec();
-        if features::is_keyword(&name) {
+        let name = text.as_bytes()[word.clone()].to_vec();
+        if features::is_keyword(&name)
+            || !features::is_code_identifier(
+                text.as_bytes(),
+                word.start,
+                &self.shared.opts.keywords,
+            )
+        {
             return None;
         }
         let open = self

@@ -557,6 +557,21 @@ pub fn is_keyword(name: &[u8]) -> bool {
     KEYWORDS.iter().any(|k| k.as_bytes() == name)
 }
 
+/// Whether an identifier of code (not of a comment or a string) starts at
+/// byte `at` of `text`.
+pub fn is_code_identifier(text: &[u8], at: usize, keywords: &KeywordSet) -> bool {
+    let mut found = false;
+    lexer::scan(
+        text,
+        &ScanOptions {
+            keywords,
+            chunk_size: 0,
+        },
+        |_, _, start, _| found |= start == at,
+    );
+    found
+}
+
 /// Fallback when Go to Definition finds nothing: top-level occurrences of
 /// the name (brace depth 0), lines that start with a definition macro first.
 pub struct FallbackJob {
@@ -719,6 +734,12 @@ mod tests {
             vec![(0, 11, 0), (1, 8, 1), (3, 7, 2)]
         );
         assert!(is_keyword(b"return") && !is_keyword(b"Foo"));
+        let t = b"int a; /* b */ char *s = \"c\"; d;";
+        let at = |w: &[u8]| t.windows(w.len()).position(|x| x == w).unwrap();
+        assert!(is_code_identifier(t, at(b"a"), &kw));
+        assert!(is_code_identifier(t, at(b"d;"), &kw));
+        assert!(!is_code_identifier(t, at(b"b "), &kw));
+        assert!(!is_code_identifier(t, at(b"c\""), &kw));
     }
 
     #[test]

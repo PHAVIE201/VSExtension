@@ -138,6 +138,10 @@ fn fallback_returns_top_level_occurrences() {
         l.def("unity/all_tests.c", "|OnBusOff();", 0),
         vec![l.at("unity/test_can.c", "DECLARE_SIGNAL_HANDLER(|OnBusOff);", 0)]
     );
+    // Nor do names inside comments.
+    assert!(l
+        .def("unity/test_can.c", "/* Group under |test", 0)
+        .is_empty());
     // Keywords never trigger it.
     assert!(l
         .def("unity/all_tests.c", "|static void RunAllTests", 0)
