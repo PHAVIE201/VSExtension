@@ -249,14 +249,36 @@ pub fn load(path: &Path, expected_fingerprint: u64) -> io::Result<(Index, Header
     for _ in 0..nroots {
         roots.push(r.string()?);
     }
-    let mut interners = Vec::new();
-    for _ in 0..2 {
-        let arena = r.blob()?;
-        let ends = r.u32s()?;
-        interners.push(Interner::from_parts(arena, ends).ok_or_else(|| bad("bad strings"))?);
-    }
-    let dirs = interners.pop().ok_or_else(|| bad("dirs"))?;
-    let names = interners.pop().ok_or_else(|| bad("names"))?;
+    // The names hash table (millions of entries) is built on a helper
+    // thread while the rest of the file is read.
+    let names_arena = r.blob()?;
+    let names_ends = r.u32s()?;
+    let names_len = names_ends.len();
+    let (names, rest) = std::thread::scope(|scope| {
+        let names = std::thread::Builder::new()
+            .name("cache-names".into())
+            .spawn_scoped(scope, move || Interner::from_parts(names_arena, names_ends));
+        let rest = read_rest(&mut r, names_len);
+        let names = match names {
+            Ok(h) => h.join().ok().flatten(),
+            Err(_) => None,
+        };
+        (names, rest)
+    });
+    let (dirs, files, syms) = rest?;
+    let names = names.ok_or_else(|| bad("bad strings"))?;
+    let index =
+        Index::from_parts(names, dirs, syms, files).ok_or_else(|| bad("inconsistent index"))?;
+    Ok((index, Header { fingerprint, roots }))
+}
+
+type Rest = (Interner, Vec<FileRec>, crate::index::SymStore);
+
+/// Everything after the names: dirs, files, symbols, checksum.
+fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
+    let arena = r.blob()?;
+    let ends = r.u32s()?;
+    let dirs = Interner::from_parts(arena, ends).ok_or_else(|| bad("bad strings"))?;
     let nfiles = r.len(40)?;
     let mut files = Vec::with_capacity(nfiles);
     for _ in 0..nfiles {
@@ -298,7 +320,7 @@ pub fn load(path: &Path, expected_fingerprint: u64) -> io::Result<(Index, Header
         let b = r.bytes(k * SYM_BYTES)?;
         for c in b.chunks_exact(SYM_BYTES) {
             let v = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-            let s = Sym::from_raw([v(0), v(4), v(8), v(12)], names.len())
+            let s = Sym::from_raw([v(0), v(4), v(8), v(12)], names_len)
                 .ok_or_else(|| bad("bad symbol"))?;
             syms.push(s);
         }
@@ -313,9 +335,7 @@ pub fn load(path: &Path, expected_fingerprint: u64) -> io::Result<(Index, Header
     if u64::from_le_bytes(tail) != expected {
         return Err(bad("checksum mismatch"));
     }
-    let index =
-        Index::from_parts(names, dirs, syms, files).ok_or_else(|| bad("inconsistent index"))?;
-    Ok((index, Header { fingerprint, roots }))
+    Ok((dirs, files, syms))
 }
 
 /// Remove a leftover temporary file from an interrupted write.

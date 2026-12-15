@@ -190,14 +190,19 @@ def main():
 
         # 2. Definition latency
         qs = pick_queries(args.repo, args.queries, rnd)
-        opened = set()
+        opened = {}
         lat = []
         found = 0
         for path, text, li, col in qs:
             u = uri(path)
             if u not in opened:
                 lsp.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "c", "version": 1, "text": text}})
-                opened.add(u)
+                opened[u] = True
+                # Like an editor with at most 20 tabs: close the oldest.
+                while len(opened) > 20:
+                    old = next(iter(opened))
+                    del opened[old]
+                    lsp.notify("textDocument/didClose", {"textDocument": {"uri": old}})
             t = time.perf_counter()
             r = lsp.request("textDocument/definition", {"textDocument": {"uri": u}, "position": {"line": li, "character": col}})
             lat.append((time.perf_counter() - t) * 1000)

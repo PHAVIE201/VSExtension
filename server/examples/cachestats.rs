@@ -10,7 +10,38 @@ fn main() {
     let fp_at = 20 + vlen;
     let fp = u64::from_le_bytes(raw[fp_at..fp_at + 8].try_into().unwrap());
     drop(raw);
+    let t = std::time::Instant::now();
     let (ix, _) = c_nav_lite::cache::load(std::path::Path::new(&path), fp).expect("load");
+    println!("load {:?}", t.elapsed());
+    {
+        let n = ix.names.len();
+        let t = std::time::Instant::now();
+        let hs: Vec<u64> = (0..n as u32)
+            .map(|i| c_nav_lite::hash::hash_bytes(ix.names.resolve(i)))
+            .collect();
+        println!("hash {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let mut table: hashbrown::HashTable<u32> = hashbrown::HashTable::with_capacity(n);
+        for (id, &h) in hs.iter().enumerate() {
+            table.insert_unique(h, id as u32, |&i| hs[i as usize]);
+        }
+        println!("insert {:?}", t.elapsed());
+        let mut d = hs.clone();
+        d.sort_unstable();
+        d.dedup();
+        let mut lo: Vec<u64> = hs.iter().map(|h| h & 0x3f_ffff).collect();
+        lo.sort_unstable();
+        lo.dedup();
+        let mut top: Vec<u64> = hs.iter().map(|h| h >> 57).collect();
+        top.sort_unstable();
+        top.dedup();
+        println!(
+            "distinct full {} low22 {} top7 {}",
+            d.len(),
+            lo.len(),
+            top.len()
+        );
+    }
     let st = ix.stats();
     println!("{st:?}");
     let n = ix.names.len();
