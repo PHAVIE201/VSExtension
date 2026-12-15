@@ -1,0 +1,282 @@
+// C Nav Lite — VS Code client.
+//
+// Deliberately minimal: start the bundled language server (one process per
+// window, low priority), pass the settings, show a status bar item and offer
+// four commands. No network, no telemetry, no shell, no other processes.
+// The only thing written to disk is the server's cache in this extension's
+// workspace storage (context.storageUri).
+
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { spawn } from "child_process";
+import * as vscode from "vscode";
+import {
+  CloseAction,
+  ErrorAction,
+  LanguageClient,
+  LanguageClientOptions,
+  RevealOutputChannelOn,
+  ServerOptions,
+} from "vscode-languageclient/node";
+
+const MAX_RESTARTS = 3;
+const CACHE_FILE = "c-nav-lite.index";
+
+let client: LanguageClient | undefined;
+let output: vscode.OutputChannel;
+let status: vscode.StatusBarItem;
+let restarts = 0;
+let starting: Promise<void> | undefined;
+let watcher: vscode.FileSystemWatcher | undefined;
+
+interface StatusParams {
+  state: "indexing" | "ready";
+  done: number;
+  total: number;
+  files: number;
+}
+
+function cfg(): vscode.WorkspaceConfiguration {
+  return vscode.workspace.getConfiguration("cNavLite");
+}
+
+function serverPath(context: vscode.ExtensionContext): string {
+  const exe = process.platform === "win32" ? "c-nav-lite-server.exe" : "c-nav-lite-server";
+  return path.join(context.extensionPath, "bin", exe);
+}
+
+function initializationOptions(context: vscode.ExtensionContext): Record<string, unknown> {
+  const c = cfg();
+  return {
+    storagePath: context.storageUri?.fsPath,
+    exclude: c.get<string[]>("exclude", []),
+    fileExtensions: c.get<string[]>("fileExtensions"),
+    maxFileSizeMB: c.get<number>("maxFileSizeMB", 64),
+    threads: c.get<number>("threads", 2),
+    references: {
+      enable: c.get<boolean>("references.enable", true),
+      maxResults: c.get<number>("references.maxResults", 500),
+    },
+    workspaceSymbol: { maxResults: c.get<number>("workspaceSymbol.maxResults", 200) },
+    deprioritizeFolders: c.get<string[]>("deprioritizeFolders"),
+    logLevel: c.get<string>("logLevel", "error"),
+    cppParser: c.get<boolean>("cppParser", true),
+    extraKeywords: c.get<string[]>("extraKeywords", []),
+  };
+}
+
+function setStatus(text: string, tooltip: string): void {
+  status.text = text;
+  status.tooltip = tooltip;
+  status.show();
+}
+
+function onStatus(p: StatusParams): void {
+  if (p.state === "indexing") {
+    const progress = p.total > 0 ? `${p.done}/${p.total}` : "…";
+    setStatus(`$(sync~spin) C Nav: indexing ${progress}`, "C Nav Lite is indexing — click to show the log");
+  } else {
+    setStatus(`$(database) C Nav: ${p.files} files`, "C Nav Lite index ready — click to show the log");
+  }
+}
+
+async function start(context: vscode.ExtensionContext): Promise<void> {
+  if (client || !cfg().get<boolean>("enable", true)) {
+    return;
+  }
+  const bin = serverPath(context);
+  if (!fs.existsSync(bin)) {
+    setStatus("$(warning) C Nav: no server", `Server binary not found: ${bin}`);
+    output.appendLine(`[error] server binary not found: ${bin} (wrong VSIX platform?)`);
+    vscode.window.showWarningMessage(
+      "C Nav Lite: không tìm thấy server cho nền tảng này. Hãy cài đúng gói VSIX (win32-x64 / linux-x64)."
+    );
+    return;
+  }
+
+  if (process.platform !== "win32") {
+    // Some VSIX extractors drop the executable bit of bundled binaries.
+    try {
+      fs.accessSync(bin, fs.constants.X_OK);
+    } catch {
+      try {
+        fs.chmodSync(bin, 0o755);
+      } catch (e) {
+        output.appendLine(`[error] server binary is not executable: ${e}`);
+      }
+    }
+  }
+
+  const serverOptions: ServerOptions = async () => {
+    const child = spawn(bin, ["--stdio"], {
+      shell: false,
+      windowsHide: true,
+      stdio: "pipe",
+      cwd: path.dirname(bin),
+      env: { ...process.env, RUST_BACKTRACE: "0" },
+    });
+    if (cfg().get<boolean>("lowPriority", true) && child.pid !== undefined) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+      } catch (e) {
+        output.appendLine(`[info] could not lower server priority: ${e}`);
+      }
+    }
+    return child;
+  };
+
+  const exts = (cfg().get<string[]>("fileExtensions") ?? ["c", "h"])
+    .map((e) => e.replace(/^[*.]+/, "").trim())
+    .filter((e) => /^[A-Za-z0-9_+-]+$/.test(e));
+  watcher?.dispose();
+  watcher = vscode.workspace.createFileSystemWatcher(`**/*.{${exts.join(",")}}`);
+
+  const clientOptions: LanguageClientOptions = {
+    documentSelector: [
+      { scheme: "file", language: "c" },
+      { scheme: "file", language: "cpp" },
+    ],
+    synchronize: { fileEvents: watcher },
+    initializationOptions: initializationOptions(context),
+    outputChannel: output,
+    revealOutputChannelOn: RevealOutputChannelOn.Never,
+    errorHandler: {
+      error: () => ({ action: ErrorAction.Continue }),
+      closed: () => {
+        restarts += 1;
+        if (restarts <= MAX_RESTARTS) {
+          output.appendLine(`[error] server stopped unexpectedly; restarting (${restarts}/${MAX_RESTARTS})`);
+          return { action: CloseAction.Restart, handled: true };
+        }
+        setStatus("$(warning) C Nav: stopped", "C Nav Lite server stopped — see the log");
+        vscode.window
+          .showWarningMessage("C Nav Lite đã dừng sau nhiều lần lỗi. Xem log để biết chi tiết.", "Show Log")
+          .then((choice) => {
+            if (choice) {
+              output.show(true);
+            }
+          });
+        return { action: CloseAction.DoNotRestart, handled: true };
+      },
+    },
+  };
+
+  const c = new LanguageClient("cNavLite", "C Nav Lite", serverOptions, clientOptions);
+  client = c;
+  context.subscriptions.push(c.onNotification("cNavLite/status", onStatus));
+  setStatus("$(sync~spin) C Nav: starting", "C Nav Lite is starting");
+  try {
+    await c.start();
+  } catch (e) {
+    output.appendLine(`[error] failed to start server: ${e}`);
+    setStatus("$(warning) C Nav: error", "C Nav Lite failed to start — see the log");
+    client = undefined;
+  }
+}
+
+async function stop(): Promise<void> {
+  const c = client;
+  client = undefined;
+  watcher?.dispose();
+  watcher = undefined;
+  if (c) {
+    try {
+      await c.stop(5000);
+    } catch (e) {
+      output.appendLine(`[info] stop: ${e}`);
+    }
+  }
+}
+
+async function restart(context: vscode.ExtensionContext): Promise<void> {
+  await (starting ?? Promise.resolve());
+  starting = (async () => {
+    await stop();
+    restarts = 0;
+    if (cfg().get<boolean>("enable", true)) {
+      await start(context);
+    } else {
+      setStatus("$(circle-slash) C Nav: disabled", "C Nav Lite is disabled (cNavLite.enable)");
+    }
+  })();
+  await starting;
+}
+
+async function request<T>(method: string): Promise<T | undefined> {
+  if (!client) {
+    vscode.window.showInformationMessage("C Nav Lite chưa chạy (mở một file C/C++ hoặc bật cNavLite.enable).");
+    return undefined;
+  }
+  return client.sendRequest<T>(method);
+}
+
+function mb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  output = vscode.window.createOutputChannel("C Nav Lite");
+  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
+  status.command = "cNavLite.showLog";
+  context.subscriptions.push(output, status);
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("cNavLite.showLog", () => output.show(true)),
+    vscode.commands.registerCommand("cNavLite.rebuildIndex", async () => {
+      if (await request<string>("cNavLite/rebuildIndex")) {
+        setStatus("$(sync~spin) C Nav: indexing …", "C Nav Lite is re-indexing");
+      }
+    }),
+    vscode.commands.registerCommand("cNavLite.clearCache", async () => {
+      if (client) {
+        const msg = await client.sendRequest<string>("cNavLite/clearCache");
+        vscode.window.showInformationMessage(`C Nav Lite: ${msg}`);
+      } else if (context.storageUri) {
+        // Server not running: remove our own cache file directly.
+        const file = path.join(context.storageUri.fsPath, CACHE_FILE);
+        fs.rmSync(file, { force: true });
+        vscode.window.showInformationMessage(`C Nav Lite: cache removed (${file})`);
+      }
+    }),
+    vscode.commands.registerCommand("cNavLite.showStats", async () => {
+      const s = await request<Record<string, number | boolean | string | null>>("cNavLite/stats");
+      if (!s) {
+        return;
+      }
+      const lines = [
+        `C Nav Lite ${s.version}`,
+        `Files: ${s.files}`,
+        `Symbols: ${s.symbols} (names: ${s.names})`,
+        `Index memory (estimated): ${mb(Number(s.indexBytes))}`,
+        `Last indexing: ${s.lastIndexFiles} files parsed in ${(Number(s.lastIndexMs) / 1000).toFixed(1)} s`,
+        `Cache: ${s.cacheLoadMs === null ? "not loaded" : `loaded in ${s.cacheLoadMs} ms`}, ${mb(Number(s.cacheBytes))}`,
+        `Indexing now: ${s.indexing ? `${s.done}/${s.total}` : "no"}`,
+        `Threads: ${s.threads}, open documents: ${s.openDocuments}, failed files: ${s.failedFiles}`,
+      ];
+      for (const l of lines) {
+        output.appendLine(l);
+      }
+      output.show(true);
+      vscode.window.showInformationMessage(
+        `C Nav Lite: ${s.files} files, ${s.symbols} symbols, ~${mb(Number(s.indexBytes))}`
+      );
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("cNavLite")) {
+        restart(context);
+      }
+    })
+  );
+
+  if (cfg().get<boolean>("enable", true)) {
+    starting = start(context);
+    await starting;
+  } else {
+    setStatus("$(circle-slash) C Nav: disabled", "C Nav Lite is disabled (cNavLite.enable)");
+  }
+}
+
+export async function deactivate(): Promise<void> {
+  await stop();
+}

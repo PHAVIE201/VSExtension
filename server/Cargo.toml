@@ -43,6 +43,8 @@ tempfile = "3"
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Deliberately "unwind" (not "abort"): panics are caught per file / per request
+# so that one malformed source file can never take the server down (see PROGRESS.md).
+panic = "unwind"
 strip = true
 debug = false

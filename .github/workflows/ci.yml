@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            vsce_target: linux-x64
+            exe: c-nav-lite-server
+          - os: windows-latest
+            vsce_target: win32-x64
+            exe: c-nav-lite-server.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: server
+
+      - name: cargo fmt
+        working-directory: server
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        working-directory: server
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        working-directory: server
+        run: cargo test --release --locked
+
+      - name: Install cargo-audit / cargo-deny
+        uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: cargo audit
+        working-directory: server
+        run: cargo audit
+
+      - name: cargo deny
+        working-directory: server
+        run: cargo deny check
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+
+      - name: Client install
+        working-directory: client
+        run: npm ci
+
+      - name: Client lint
+        working-directory: client
+        run: npm run lint
+
+      - name: Client build
+        working-directory: client
+        run: npm run build
+
+      - name: Client manifest checks
+        working-directory: client
+        run: npm test
+
+      - name: npm audit (runtime dependencies)
+        working-directory: client
+        run: npm audit --omit=dev
+
+      - name: Package VSIX (smoke test)
+        shell: bash
+        run: |
+          mkdir -p client/bin
+          cp "server/target/release/${{ matrix.exe }}" client/bin/
+          cd client
+          npx vsce package --target ${{ matrix.vsce_target }} -o ../c-nav-lite-${{ matrix.vsce_target }}.vsix
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: vsix-${{ matrix.vsce_target }}
+          path: c-nav-lite-${{ matrix.vsce_target }}.vsix
+          retention-days: 7

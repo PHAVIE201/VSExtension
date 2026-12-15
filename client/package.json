@@ -1,0 +1,201 @@
+{
+  "name": "c-nav-lite",
+  "displayName": "C Nav Lite — Go to Definition cho C/C++ nhúng",
+  "description": "Nhẹ, nhanh, chỉ đọc repo: Go to Definition kiểu Tag Parser cho repo C/C++ nhúng rất lớn, không cần build hay compile_commands.json. Lightweight tag-parser Go to Definition for huge embedded C/C++ code bases.",
+  "version": "0.1.0",
+  "publisher": "phavie201",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PHAVIE201/VSExtension.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PHAVIE201/VSExtension/issues"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "c",
+    "c++",
+    "embedded",
+    "go to definition",
+    "tag parser",
+    "renesas",
+    "autosar"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp"
+  ],
+  "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "cNavLite.rebuildIndex",
+        "title": "Rebuild Index",
+        "category": "C Nav"
+      },
+      {
+        "command": "cNavLite.showLog",
+        "title": "Show Log",
+        "category": "C Nav"
+      },
+      {
+        "command": "cNavLite.clearCache",
+        "title": "Clear Cache",
+        "category": "C Nav"
+      },
+      {
+        "command": "cNavLite.showStats",
+        "title": "Show Index Stats",
+        "category": "C Nav"
+      }
+    ],
+    "configuration": {
+      "title": "C Nav Lite",
+      "properties": {
+        "cNavLite.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Bật/tắt C Nav Lite (Enable C Nav Lite)."
+        },
+        "cNavLite.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Glob (tương đối với thư mục workspace) cần bỏ qua, cộng thêm vào danh sách mặc định (.git, .svn, .vs, .vscode, .cache, node_modules, build, out, Debug, Release) và .gitignore. Ví dụ: \"generated/**\"."
+        },
+        "cNavLite.fileExtensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "c",
+            "h",
+            "cpp",
+            "hpp",
+            "cc",
+            "hh",
+            "inc"
+          ],
+          "description": "Đuôi file được index (File extensions to index)."
+        },
+        "cNavLite.maxFileSizeMB": {
+          "type": "number",
+          "default": 64,
+          "minimum": 1,
+          "maximum": 2048,
+          "description": "Bỏ qua file lớn hơn giá trị này (MB). Skip files larger than this."
+        },
+        "cNavLite.threads": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 64,
+          "description": "Số thread dùng để index (tối đa = số core). Indexing threads."
+        },
+        "cNavLite.lowPriority": {
+          "type": "boolean",
+          "default": true,
+          "description": "Chạy server với độ ưu tiên tiến trình thấp (below normal)."
+        },
+        "cNavLite.references.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Bật Find All References (tìm theo tên, có giới hạn)."
+        },
+        "cNavLite.references.maxResults": {
+          "type": "integer",
+          "default": 500,
+          "minimum": 1,
+          "description": "Số kết quả references tối đa."
+        },
+        "cNavLite.workspaceSymbol.maxResults": {
+          "type": "integer",
+          "default": 200,
+          "minimum": 1,
+          "description": "Số kết quả tối đa cho Go to Symbol in Workspace."
+        },
+        "cNavLite.deprioritizeFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "test",
+            "tests",
+            "sample",
+            "samples",
+            "example",
+            "examples"
+          ],
+          "description": "Kết quả trong các thư mục có tên này được xếp sau (Results in these folders rank lower)."
+        },
+        "cNavLite.logLevel": {
+          "type": "string",
+          "enum": [
+            "error",
+            "info",
+            "debug"
+          ],
+          "default": "error",
+          "description": "Mức log trong Output \"C Nav Lite\"."
+        },
+        "cNavLite.cppParser": {
+          "type": "boolean",
+          "default": true,
+          "description": "Dùng grammar C++ cho .cpp/.hpp/.cc/.hh (tắt để dùng grammar C cho mọi file)."
+        },
+        "cNavLite.extraKeywords": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Từ khoá riêng của compiler cần coi như khoảng trắng khi parse (vd \"__my_attr\"). Thêm \"()\" ở cuối để bỏ cả đối số: \"__section()\"."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify --legal-comments=none",
+    "watch": "npm run build -- --watch",
+    "lint": "eslint src scripts && tsc --noEmit",
+    "test": "node scripts/check-package.mjs",
+    "vscode:prepublish": "node scripts/prepare-package.mjs && npm run build"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "20.19.43",
+    "@types/vscode": "1.82.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.25.12",
+    "eslint": "10.17.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.13"
+    }
+  }
+}

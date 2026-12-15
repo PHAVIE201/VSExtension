@@ -219,7 +219,7 @@ fn incremental_updates_from_file_events() {
 fn multi_root_workspace() {
     let a = Fixture::new();
     let b = tempfile::tempdir().unwrap();
-    let broot = std::fs::canonicalize(b.path()).unwrap();
+    let broot = canonical(b.path());
     std::fs::write(broot.join("second.c"), "int second_root_symbol;\n").unwrap();
     let mut l = Lsp::start_roots(&[&a.root, &broot], Some(&a.storage), json!({}));
     l.wait_ready();

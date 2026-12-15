@@ -41,14 +41,21 @@ impl Fixture {
         let root = tmp.path().join("ws");
         copy_dir(&testdata(), &root);
         let storage = tmp.path().join("storage");
-        // Canonical paths so that comparisons with server output are exact.
-        let root = std::fs::canonicalize(&root).unwrap();
+        // Canonical (long, non-verbatim) paths so that comparisons with
+        // server output are exact on every platform.
+        let root = canonical(&root);
         Fixture {
             _tmp: tmp,
             root,
             storage,
         }
     }
+}
+
+/// `canonicalize` without the Windows `\\?\` prefix.
+pub fn canonical(p: &Path) -> PathBuf {
+    let c = std::fs::canonicalize(p).unwrap();
+    PathBuf::from(c_nav_lite::uri::strip_verbatim(&c.to_string_lossy()))
 }
 
 pub fn path_to_uri(p: &Path) -> String {
@@ -289,10 +296,16 @@ impl Lsp {
 
     fn rel_of(&self, uri: &str) -> String {
         let p = c_nav_lite::uri::uri_to_path(uri).unwrap();
-        p.strip_prefix(&self.root)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/")
+        // Compare normalized keys (case-insensitive on Windows).
+        let pk = c_nav_lite::uri::path_key(&p);
+        let rk = c_nav_lite::uri::path_key(&self.root);
+        let s = p.to_string_lossy();
+        if pk.len() > rk.len() && pk.starts_with(&rk) && s.len() == pk.len() {
+            return s[rk.len()..]
+                .trim_start_matches(['/', '\\'])
+                .replace('\\', "/");
+        }
+        s.replace('\\', "/")
     }
 
     pub fn locations(&self, v: &Value) -> Vec<(String, u32, u32)> {
