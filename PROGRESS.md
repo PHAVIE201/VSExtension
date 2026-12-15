@@ -14,7 +14,7 @@
 | 7 | Tối ưu RAM/CPU, độ ưu tiên thấp, benchmark | ✅ |
 | 8 | Test an toàn, cargo audit/deny, xử lý lỗi & tự khởi động lại | ✅ |
 | 9 | Release workflow, VSIX, README, CHANGELOG | ✅ |
-| 10 | Tự review ≥ 3 vòng | 🔄 |
+| 10 | Tự review ≥ 3 vòng | ✅ |
 
 ## Quyết định thiết kế (chỗ mơ hồ → phương án đã chọn, lý do)
 
@@ -75,8 +75,9 @@
 ## Nhật ký
 - Phase 0–6: khung repo, lexer + neutralizer, extractor tree-sitter, index, cache, scanner,
   indexer song song, LSP server, testdata tự viết, test tích hợp (definition/features/cache/safety).
-- Phase 7: benchmark repo giả 5 000 file/487 MB (7,49 triệu symbol): index 37,6 s, nạp cache
-  0,7–1,2 s, RAM rảnh 281 MB (cold) / 259 MB (warm), definition p95 19 ms, CPU rảnh 0 %.
+- Phase 7: benchmark repo giả 5 000 file/487 MB (7,49 triệu symbol): index 38,0 s, nạp cache
+  0,6–1,2 s, RAM rảnh 282 MB (cold) / 260 MB (warm), definition p95 18 ms, CPU rảnh 0 %
+  (lần đo cuối, sau 3 vòng review).
   Lần đo đầu (trước tối ưu): RAM rảnh 437 MB, warm 317 MB → giảm Sym 28→20 byte, bỏ file id,
   bloom cấp phát lại ở thread merge, chỉnh glibc trên Linux.
 - Phase 8: `cargo audit` sạch (58 crate), `cargo deny check` sạch (bỏ license không dùng tới,
@@ -111,3 +112,15 @@ người dùng đặt `files.encoding` khác UTF-8 (dòng vẫn đúng) → ghi 
 Ghi nhận (không sửa): crate `ignore` mở `.gitignore`/`.ignore` theo tên khi quét đầu (nếu chính file
 ignore là symlink thì nó được đọc, chỉ để so khớp mẫu, không bao giờ được index). Khi index lần đầu,
 merge một header 50 MB giữ write lock ~0,3 s → một lệnh definition có thể chờ chừng đó.
+
+### Vòng 3 (xếp hạng kết quả, Windows, vòng đời tiến trình, client, workflow, README)
+Đã rà: thứ tự ưu tiên khớp mục 4 (ngữ cảnh → định nghĩa/khai báo → tier cục bộ/file/thư mục/include/
+còn lại → thư mục test xếp sau, chỉ trả nhóm tốt nhất, tối đa 50); khoá so sánh đường dẫn trên
+Windows (chữ thường, `\\?\`, UNC, ổ đĩa ánh xạ qua `canonicalize` cả hai phía); không có
+`println!`/mạng/tiến trình con trong server (chỉ `--version` in ra stdout trước khi vào LSP);
+client mất kết nối không qua `shutdown` → server vẫn dừng indexer và ghi cache; fingerprint cache
+gồm mọi setting ảnh hưởng tới index; restart của languageclient áp lại độ ưu tiên thấp; release
+workflow dùng đúng các bước đã chạy xanh trong CI (VSIX win32-x64 ≈ 1,98 MB).
+Benchmark chạy lại sau vòng 1–2: không suy giảm (README cập nhật số đo cuối).
+
+**Không còn vấn đề đáng kể → dừng review.**

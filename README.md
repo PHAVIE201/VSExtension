@@ -129,13 +129,13 @@ thanh ghi kiểu iodefine 20/30/40/50/30 MB (struct thanh ghi lồng union + bit
 
 | Chỉ số | Mục tiêu | Kết quả |
 |---|---|---|
-| Index lần đầu (2 thread) | < 60 s | **37,6 s** (CPU 76 s) |
-| Nạp lại từ cache (khởi động lại cửa sổ) | < 2 s | **0,7 – 1,2 s** (cache 190 MB) |
-| RAM server lúc rảnh sau index lần đầu | < 300 MB | **281 MB** (đỉnh lúc index 319 MB) |
-| RAM server lúc rảnh khi nạp từ cache | < 300 MB | **259 MB** |
+| Index lần đầu (2 thread) | < 60 s | **38,0 s** (CPU 77 s) |
+| Nạp lại từ cache (khởi động lại cửa sổ) | < 2 s | **0,6 – 1,2 s** (cache 190 MB) |
+| RAM server lúc rảnh sau index lần đầu | < 300 MB | **282 MB** (đỉnh lúc index 326 MB) |
+| RAM server lúc rảnh khi nạp từ cache | < 300 MB | **260 MB** |
 | RAM sau 1 000 lệnh definition (20 tab mở) | — | 302 MB |
-| Go to Definition p50 / p95 / max (1 000 truy vấn ngẫu nhiên) | p95 < 50 ms | **0,23 / 19,4 / 108 ms** |
-| Go to Symbol in Workspace | — | 89 ms |
+| Go to Definition p50 / p95 / max (1 000 truy vấn ngẫu nhiên) | p95 < 50 ms | **0,21 / 18,0 / 102 ms** |
+| Go to Symbol in Workspace | — | 86 ms |
 | CPU lúc rảnh | 0 % | **0,0 %** (không polling) |
 | Kích thước VSIX | < 10 MB | linux-x64 ~1,9 MB; binary server ~7,4 MB trước nén |
 
@@ -200,8 +200,8 @@ directly included files > rest, definitions before declarations, test/sample fol
 - **Disable / uninstall**: `"cNavLite.enable": false`, or Disable/Uninstall in the Extensions view.
 - **Cache**: one file `c-nav-lite.index` in the extension's workspace storage (never in the repo);
   *C Nav: Clear Cache* removes it.
-- **Benchmark** (generated 5,000-file / 487 MB repo, 7.5 M symbols, 2 threads): first index 37.6 s,
-  reload from cache 0.7–1.2 s, idle RAM 281 MB (259 MB after a cache load), definition p95 19 ms,
+- **Benchmark** (generated 5,000-file / 487 MB repo, 7.5 M symbols, 2 threads): first index 38.0 s,
+  reload from cache 0.6–1.2 s, idle RAM 282 MB (260 MB after a cache load), definition p95 18 ms,
   0 % idle CPU.
 - **Safety**: read-only on the repository, no network, no telemetry, no child processes besides the
   server, no symlinks followed, `#![forbid(unsafe_code)]`, audited dependencies.
