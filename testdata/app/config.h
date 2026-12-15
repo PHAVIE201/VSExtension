@@ -1,0 +1,1 @@
+#define APP_CONFIG_VALUE 0

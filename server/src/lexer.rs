@@ -1,0 +1,975 @@
+//! A small, error tolerant C lexer that never depends on a successful parse.
+//!
+//! One pass over the raw bytes collects:
+//! * every `#define` (object-like and function-like) — macros are never lost,
+//!   whatever the compiler dialect;
+//! * `#include` targets;
+//! * the set of identifiers used in the file (for the references pre-filter);
+//! * "neutralization" edits that make compiler specific syntax digestible for
+//!   tree-sitter without moving any byte: GHS/IAR/CC-RH keywords such as
+//!   `__interrupt` or `__packed` are blanked, IAR `@ address` clauses are
+//!   blanked, `#pragma asm ... #pragma endasm` blocks are blanked and the
+//!   AUTOSAR compiler-abstraction macros (`FUNC(void, CODE) f(...)`,
+//!   `VAR(uint8, X) v`, `P2VAR(T, A, B) p`, ...) are rewritten in place to the
+//!   plain C they stand for;
+//! * optional split points for parsing huge files in chunks.
+
+use std::ops::Range;
+
+use crate::text::{is_ident_char, is_ident_start};
+
+/// How a configured keyword is neutralized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KwKind {
+    /// Blank the identifier.
+    Blank,
+    /// Blank the identifier and its parenthesized argument list.
+    BlankCall,
+    /// AUTOSAR `FUNC(type, class)` / `VAR` / `CONST`: keep only `type`.
+    AsrType,
+    /// AUTOSAR `P2VAR(type, a, b)` & co: becomes `type *`.
+    AsrPtr,
+    /// AUTOSAR `P2FUNC(rettype, class, name)`: becomes `rettype (*name)`.
+    AsrFuncPtr,
+}
+
+/// Default compiler-specific keywords that tree-sitter-c does not know and
+/// that would otherwise derail parsing (GHS, IAR, Renesas CC-RH, ...).
+pub const DEFAULT_BLANK_KEYWORDS: &[&str] = &[
+    "__interrupt",
+    "__packed",
+    "__no_init",
+    "__ramfunc",
+    "__root",
+    "__weak",
+    "__irq",
+    "__fiq",
+    "__swi",
+    "__nested",
+    "__monitor",
+    "__task",
+    "__noreturn",
+    "__intrinsic",
+    "__nounwind",
+    "__far",
+    "__near",
+    "__huge",
+    "__tiny",
+    "__saddr",
+    "__callt",
+    "__sfr",
+    "__evenaccess",
+    "__sync",
+    "__fast_interrupt",
+    "__fastint",
+    "__ghs_noprofile",
+    "__farcall",
+    "__nearcall",
+    "__data16",
+    "__data20",
+    "__data24",
+    "__data32",
+    "__regvar",
+    "__no_bit_access",
+    "__noinline",
+    "__absolute",
+    "__flash",
+    "__eeprom",
+    "__tiny_func",
+    "__near_func",
+    "__far_func",
+    "__banked_func",
+    "STATIC",
+    "INLINE",
+    "LOCAL_INLINE",
+];
+
+const DEFAULT_BLANK_CALLS: &[&str] = &["_Pragma", "__pragma"];
+
+const ASR_TYPE: &[&str] = &["FUNC", "VAR", "CONST"];
+const ASR_PTR: &[&str] = &[
+    "P2VAR",
+    "P2CONST",
+    "CONSTP2VAR",
+    "CONSTP2CONST",
+    "FUNC_P2VAR",
+    "FUNC_P2CONST",
+];
+const ASR_FPTR: &[&str] = &["P2FUNC", "CONSTP2FUNC"];
+
+/// Set of identifiers with special treatment, looked up by hash.
+#[derive(Debug, Clone)]
+pub struct KeywordSet {
+    entries: Vec<(u64, Box<[u8]>, KwKind)>,
+}
+
+impl Default for KeywordSet {
+    fn default() -> Self {
+        Self::new(&[], true)
+    }
+}
+
+impl KeywordSet {
+    /// `extra`: user keywords; an entry ending in `()` is blanked together
+    /// with its argument list.
+    pub fn new(extra: &[String], autosar: bool) -> Self {
+        let mut entries: Vec<(u64, Box<[u8]>, KwKind)> = Vec::new();
+        let mut add = |s: &str, k: KwKind| {
+            let b = s.as_bytes();
+            if b.is_empty() || !is_ident_start(b[0]) || !b.iter().all(|&c| is_ident_char(c)) {
+                return;
+            }
+            entries.push((crate::hash::hash_bytes(b), b.into(), k));
+        };
+        for k in DEFAULT_BLANK_KEYWORDS {
+            add(k, KwKind::Blank);
+        }
+        for k in DEFAULT_BLANK_CALLS {
+            add(k, KwKind::BlankCall);
+        }
+        if autosar {
+            for k in ASR_TYPE {
+                add(k, KwKind::AsrType);
+            }
+            for k in ASR_PTR {
+                add(k, KwKind::AsrPtr);
+            }
+            for k in ASR_FPTR {
+                add(k, KwKind::AsrFuncPtr);
+            }
+        }
+        for e in extra {
+            let e = e.trim();
+            if let Some(name) = e.strip_suffix("()") {
+                add(name.trim(), KwKind::BlankCall);
+            } else {
+                add(e, KwKind::Blank);
+            }
+        }
+        // Later entries (user) win over defaults for the same identifier.
+        entries.reverse();
+        entries.sort_by_key(|e| e.0);
+        entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        KeywordSet { entries }
+    }
+
+    fn lookup(&self, ident: &[u8], h: u64) -> Option<KwKind> {
+        let i = self.entries.partition_point(|e| e.0 < h);
+        self.entries[i..]
+            .iter()
+            .take_while(|e| e.0 == h)
+            .find(|e| &*e.1 == ident)
+            .map(|e| e.2)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroDef {
+    pub name: Range<usize>,
+    pub function_like: bool,
+    /// Type hint taken from the body, e.g. `st_rscfd` for
+    /// `#define RSCFD0 (*(volatile struct st_rscfd *)0xFFD00000)`.
+    pub ty: Option<Range<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    /// Replace ASCII bytes (except line breaks) in the range by spaces.
+    Blank(Range<usize>),
+    /// Overwrite bytes at the position (only ASCII positions are touched).
+    Put(usize, &'static [u8]),
+}
+
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    pub macros: Vec<MacroDef>,
+    /// Byte range of the path inside `#include "..."` / `<...>`.
+    pub includes: Vec<Range<usize>>,
+    pub edits: Vec<Edit>,
+    /// Chunk split offsets (start of a line at top level), if requested.
+    pub boundaries: Vec<usize>,
+}
+
+pub struct ScanOptions<'a> {
+    pub keywords: &'a KeywordSet,
+    /// Compute chunk boundaries of about this many bytes and blank
+    /// conditional directives (huge files). 0 = off.
+    pub chunk_size: usize,
+}
+
+const QUALIFIERS: &[&[u8]] = &[
+    b"volatile",
+    b"const",
+    b"__far",
+    b"__near",
+    b"restrict",
+    b"__restrict",
+];
+const NOT_TYPE_NAMES: &[&[u8]] = &[
+    b"unsigned",
+    b"signed",
+    b"int",
+    b"char",
+    b"short",
+    b"long",
+    b"void",
+    b"float",
+    b"double",
+    b"struct",
+    b"union",
+    b"enum",
+    b"sizeof",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    None,
+    Define,
+    Include,
+    Other,
+}
+
+/// Body token of a `#define`, for the type hint.
+#[derive(Clone)]
+enum BodyTok {
+    Ident(Range<usize>),
+    Punct(u8),
+}
+
+/// Scan `text`. `on_ident` is called with every identifier (for the
+/// references bloom filter).
+#[allow(unused_assignments)]
+pub fn scan(
+    text: &[u8],
+    opts: &ScanOptions,
+    mut on_ident: impl FnMut(&[u8], u64, usize),
+) -> ScanResult {
+    let mut r = ScanResult::default();
+    let n = text.len();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut dir = Dir::None;
+    let mut dir_start = 0usize;
+    let mut dir_tokens = 0usize; // tokens seen after the directive name
+    let mut cur_macro: Option<MacroDef> = None;
+    let mut body: Vec<BodyTok> = Vec::new();
+    let mut asm_start: Option<usize> = None;
+    let mut blank_dir_line = false;
+    let mut brace = 0i64;
+    let mut paren = 0i64;
+    let mut last_sig: u8 = b';';
+    let mut last_boundary = 0usize;
+
+    macro_rules! end_directive {
+        ($end:expr) => {{
+            if let Some(mut m) = cur_macro.take() {
+                m.ty = type_hint(text, &body);
+                r.macros.push(m);
+            }
+            body.clear();
+            if blank_dir_line {
+                r.edits.push(Edit::Blank(dir_start..$end));
+                blank_dir_line = false;
+            }
+            dir = Dir::None;
+            last_sig = b';';
+        }};
+    }
+
+    while i < n {
+        let b = text[i];
+        match b {
+            b' ' | b'\t' | 0x0b | 0x0c => {
+                i += 1;
+            }
+            b'\n' | b'\r' => {
+                let line_end = i;
+                i += if b == b'\r' && i + 1 < n && text[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                if dir != Dir::None {
+                    end_directive!(line_end);
+                }
+                at_line_start = true;
+                if opts.chunk_size > 0
+                    && brace == 0
+                    && paren == 0
+                    && (last_sig == b';' || last_sig == b'}')
+                    && i - last_boundary >= opts.chunk_size
+                    && i < n
+                {
+                    r.boundaries.push(i);
+                    last_boundary = i;
+                }
+            }
+            b'\\' => {
+                // Line continuation: skip backslash + newline.
+                let mut j = i + 1;
+                while j < n && (text[j] == b' ' || text[j] == b'\t') {
+                    j += 1;
+                }
+                if j < n && (text[j] == b'\n' || text[j] == b'\r') {
+                    j += if text[j] == b'\r' && j + 1 < n && text[j + 1] == b'\n' {
+                        2
+                    } else {
+                        1
+                    };
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < n && text[i + 1] == b'/' => {
+                // Line comment (honours backslash continuation).
+                let mut j = i + 2;
+                while j < n {
+                    let c = text[j];
+                    if c == b'\n' || c == b'\r' {
+                        let mut k = j;
+                        while k > i + 2 && (text[k - 1] == b' ' || text[k - 1] == b'\t') {
+                            k -= 1;
+                        }
+                        if text[k - 1] == b'\\' {
+                            j += if c == b'\r' && j + 1 < n && text[j + 1] == b'\n' {
+                                2
+                            } else {
+                                1
+                            };
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            b'/' if i + 1 < n && text[i + 1] == b'*' => {
+                i = match memchr::memmem::find(&text[i + 2..], b"*/") {
+                    Some(p) => i + 2 + p + 2,
+                    None => n,
+                };
+            }
+            b'"' | b'\'' => {
+                let end = skip_quoted(text, i);
+                if dir == Dir::Include && b == b'"' && dir_tokens == 0 {
+                    r.includes.push(i + 1..end.saturating_sub(1).max(i + 1));
+                }
+                if dir == Dir::None || dir == Dir::Define {
+                    last_sig = b'"';
+                }
+                if dir != Dir::None {
+                    dir_tokens += 1;
+                }
+                at_line_start = false;
+                i = end;
+            }
+            b'<' if dir == Dir::Include && dir_tokens == 0 => {
+                let mut j = i + 1;
+                while j < n && text[j] != b'>' && text[j] != b'\n' && text[j] != b'\r' {
+                    j += 1;
+                }
+                r.includes.push(i + 1..j);
+                dir_tokens += 1;
+                i = if j < n && text[j] == b'>' { j + 1 } else { j };
+            }
+            b'#' if at_line_start => {
+                at_line_start = false;
+                dir_start = i;
+                let mut j = i + 1;
+                while j < n && (text[j] == b' ' || text[j] == b'\t') {
+                    j += 1;
+                }
+                let ns = j;
+                while j < n && is_ident_char(text[j]) {
+                    j += 1;
+                }
+                let name = &text[ns..j];
+                dir_tokens = 0;
+                dir = match name {
+                    b"define" => Dir::Define,
+                    b"include" | b"include_next" | b"import" => Dir::Include,
+                    _ => Dir::Other,
+                };
+                match name {
+                    b"if" | b"ifdef" | b"ifndef" | b"elif" | b"else" | b"endif" | b"elifdef"
+                    | b"elifndef"
+                        if opts.chunk_size > 0 =>
+                    {
+                        blank_dir_line = true;
+                    }
+                    b"pragma" => {
+                        let mut k = j;
+                        while k < n && (text[k] == b' ' || text[k] == b'\t') {
+                            k += 1;
+                        }
+                        let ws = k;
+                        while k < n && is_ident_char(text[k]) {
+                            k += 1;
+                        }
+                        match &text[ws..k] {
+                            b"asm" if asm_start.is_none() => {
+                                let mut e = k;
+                                while e < n && text[e] != b'\n' && text[e] != b'\r' {
+                                    e += 1;
+                                }
+                                asm_start = Some(e);
+                            }
+                            b"endasm" => {
+                                if let Some(s) = asm_start.take() {
+                                    r.edits.push(Edit::Blank(s..dir_start));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                if dir == Dir::Define {
+                    // Macro name.
+                    let mut k = j;
+                    while k < n && (text[k] == b' ' || text[k] == b'\t') {
+                        k += 1;
+                    }
+                    let s = k;
+                    if k < n && is_ident_start(text[k]) {
+                        while k < n && is_ident_char(text[k]) {
+                            k += 1;
+                        }
+                        let fl = k < n && text[k] == b'(';
+                        on_ident(&text[s..k], crate::hash::hash_bytes(&text[s..k]), s);
+                        cur_macro = Some(MacroDef {
+                            name: s..k,
+                            function_like: fl,
+                            ty: None,
+                        });
+                        if fl {
+                            // Skip the parameter list so it is not taken as the body.
+                            while k < n && text[k] != b')' && text[k] != b'\n' && text[k] != b'\r' {
+                                k += 1;
+                            }
+                            if k < n && text[k] == b')' {
+                                k += 1;
+                            }
+                        }
+                        j = k;
+                    }
+                }
+                i = j;
+            }
+            _ if is_ident_start(b) => {
+                at_line_start = false;
+                let s = i;
+                while i < n && is_ident_char(text[i]) {
+                    i += 1;
+                }
+                // String literal prefixes: L"..", u8'..', ...
+                if i < n
+                    && (text[i] == b'"' || text[i] == b'\'')
+                    && matches!(&text[s..i], b"L" | b"u" | b"U" | b"u8")
+                {
+                    i = skip_quoted(text, i);
+                    last_sig = b'"';
+                    continue;
+                }
+                let ident = &text[s..i];
+                let h = crate::hash::hash_bytes(ident);
+                on_ident(ident, h, s);
+                match dir {
+                    Dir::None => {
+                        last_sig = b'a';
+                        if let Some(kind) = opts.keywords.lookup(ident, h) {
+                            i = neutralize(text, s, i, kind, &mut r.edits);
+                        }
+                    }
+                    Dir::Define => {
+                        dir_tokens += 1;
+                        if body.len() < 64 {
+                            body.push(BodyTok::Ident(s..i));
+                        }
+                    }
+                    _ => dir_tokens += 1,
+                }
+            }
+            b'0'..=b'9' => {
+                at_line_start = false;
+                i = skip_number(text, i);
+                if dir == Dir::None {
+                    last_sig = b'0';
+                } else {
+                    dir_tokens += 1;
+                    if dir == Dir::Define && body.len() < 64 {
+                        body.push(BodyTok::Punct(b'0'));
+                    }
+                }
+            }
+            b'@' if dir == Dir::None => {
+                // IAR absolute placement: `int x @ 0x100;` / `void f(void) @ "SEC" {`
+                let mut j = i + 1;
+                while j < n && !matches!(text[j], b';' | b'=' | b'{' | b',' | b'\n' | b'\r') {
+                    if text[j] == b'"' {
+                        j = skip_quoted(text, j);
+                        continue;
+                    }
+                    j += 1;
+                }
+                r.edits.push(Edit::Blank(i..j));
+                at_line_start = false;
+                i = j;
+            }
+            _ => {
+                at_line_start = false;
+                if dir == Dir::None {
+                    match b {
+                        b'{' => brace += 1,
+                        b'}' => brace = (brace - 1).max(0),
+                        b'(' => paren += 1,
+                        b')' => paren = (paren - 1).max(0),
+                        _ => {}
+                    }
+                    last_sig = b;
+                } else {
+                    dir_tokens += 1;
+                    if dir == Dir::Define && body.len() < 64 {
+                        body.push(BodyTok::Punct(b));
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if dir != Dir::None {
+        end_directive!(n);
+    }
+    r
+}
+
+/// Skip a quoted literal starting at `i` (the quote). Stops at an unescaped
+/// matching quote or at an unescaped line end. Returns the index after it.
+fn skip_quoted(text: &[u8], i: usize) -> usize {
+    let q = text[i];
+    let n = text.len();
+    let mut j = i + 1;
+    while j < n {
+        match text[j] {
+            b'\\' => j += 2,
+            b'\n' | b'\r' => return j,
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    n
+}
+
+fn skip_number(text: &[u8], mut i: usize) -> usize {
+    let n = text.len();
+    while i < n {
+        let c = text[i];
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+            if matches!(c, b'e' | b'E' | b'p' | b'P')
+                && i + 1 < n
+                && matches!(text[i + 1], b'+' | b'-')
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        } else if c == b'\'' && i + 1 < n && text[i + 1].is_ascii_alphanumeric() {
+            i += 1; // C++14 digit separator
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Skip whitespace and comments (not line breaks inside directives: callers
+/// only use this in code context).
+fn skip_ws(text: &[u8], mut i: usize) -> usize {
+    let n = text.len();
+    while i < n {
+        match text[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
+            b'/' if i + 1 < n && text[i + 1] == b'*' => {
+                i = match memchr::memmem::find(&text[i + 2..], b"*/") {
+                    Some(p) => i + 2 + p + 2,
+                    None => n,
+                };
+            }
+            b'/' if i + 1 < n && text[i + 1] == b'/' => {
+                while i < n && text[i] != b'\n' && text[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Parse a parenthesized argument list starting at `open` (`(`). Returns the
+/// index of the closing paren and the trimmed byte span of each top-level
+/// argument. Gives up on anything that does not look like a short list.
+fn paren_args(text: &[u8], open: usize) -> Option<(usize, Vec<Range<usize>>)> {
+    let n = text.len();
+    let limit = (open + 4096).min(n);
+    let mut depth = 0i32;
+    let mut args = Vec::new();
+    let mut arg_start = open + 1;
+    let mut j = open;
+    while j < limit {
+        match text[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    args.push(trim(text, arg_start..j));
+                    return Some((j, args));
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(trim(text, arg_start..j));
+                arg_start = j + 1;
+            }
+            b';' | b'{' | b'}' | b'#' => return None,
+            b'"' | b'\'' => {
+                j = skip_quoted(text, j);
+                continue;
+            }
+            b'/' if j + 1 < n && (text[j + 1] == b'*' || text[j + 1] == b'/') => {
+                j = skip_ws(text, j);
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn trim(text: &[u8], r: Range<usize>) -> Range<usize> {
+    let mut s = r.start;
+    let mut e = r.end;
+    while s < e && text[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && text[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    s..e
+}
+
+/// Emit edits for a keyword occurrence at `s..e`; returns where scanning
+/// continues (unchanged `e` so that argument identifiers are still seen).
+fn neutralize(text: &[u8], s: usize, e: usize, kind: KwKind, edits: &mut Vec<Edit>) -> usize {
+    match kind {
+        KwKind::Blank => edits.push(Edit::Blank(s..e)),
+        KwKind::BlankCall => {
+            let o = skip_ws(text, e);
+            if o < text.len() && text[o] == b'(' {
+                if let Some((close, _)) = paren_args(text, o) {
+                    edits.push(Edit::Blank(s..close + 1));
+                    return close + 1;
+                }
+            }
+            edits.push(Edit::Blank(s..e));
+        }
+        KwKind::AsrType | KwKind::AsrPtr | KwKind::AsrFuncPtr => {
+            let o = skip_ws(text, e);
+            if o >= text.len() || text[o] != b'(' {
+                return e;
+            }
+            let Some((close, args)) = paren_args(text, o) else {
+                return e;
+            };
+            let want = if kind == KwKind::AsrType { 2 } else { 3 };
+            if args.len() != want || args.iter().any(|a| a.is_empty()) {
+                return e;
+            }
+            let a0 = args[0].clone();
+            edits.push(Edit::Blank(s..a0.start));
+            match kind {
+                KwKind::AsrType => edits.push(Edit::Blank(a0.end..close + 1)),
+                KwKind::AsrPtr => {
+                    edits.push(Edit::Blank(a0.end..close));
+                    edits.push(Edit::Put(close, b"*"));
+                }
+                _ => {
+                    // rettype, class, name  ->  rettype (*name)
+                    let a2 = args[2].clone();
+                    if a2.start < a0.end + 2 {
+                        return e;
+                    }
+                    edits.push(Edit::Blank(a0.end..a2.start));
+                    edits.push(Edit::Put(a0.end, b"(*"));
+                }
+            }
+        }
+    }
+    e
+}
+
+/// Apply neutralization edits in place. Only ASCII bytes other than line
+/// breaks are modified, so line/column positions are unchanged.
+pub fn apply_edits(buf: &mut [u8], edits: &[Edit]) {
+    let n = buf.len();
+    for e in edits {
+        match e {
+            Edit::Blank(r) => {
+                for b in &mut buf[r.start.min(n)..r.end.min(n)] {
+                    if b.is_ascii() && *b != b'\n' && *b != b'\r' {
+                        *b = b' ';
+                    }
+                }
+            }
+            Edit::Put(p, bytes) => {
+                for (k, &c) in bytes.iter().enumerate() {
+                    if let Some(b) = buf.get_mut(p + k) {
+                        if b.is_ascii() && *b != b'\n' && *b != b'\r' {
+                            *b = c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn type_hint(text: &[u8], body: &[BodyTok]) -> Option<Range<usize>> {
+    let ident = |t: &BodyTok| match t {
+        BodyTok::Ident(r) => Some(r.clone()),
+        _ => None,
+    };
+    let is = |t: &BodyTok, w: &[u8]| matches!(t, BodyTok::Ident(r) if &text[r.clone()] == w);
+    let is_p = |t: &BodyTok, c: u8| matches!(t, BodyTok::Punct(p) if *p == c);
+    let is_qual = |t: &BodyTok| QUALIFIERS.iter().any(|q| is(t, q));
+    // `struct tag` / `union tag`
+    for w in body.windows(2) {
+        if is(&w[0], b"struct") || is(&w[0], b"union") {
+            if let Some(r) = ident(&w[1]) {
+                return Some(r);
+            }
+        }
+    }
+    // `( quals T quals * )`
+    for (k, t) in body.iter().enumerate() {
+        let Some(r) = ident(t) else { continue };
+        let w = &text[r.clone()];
+        if is_qual(t) || NOT_TYPE_NAMES.contains(&w) {
+            continue;
+        }
+        let mut a = k;
+        while a > 0 && is_qual(&body[a - 1]) {
+            a -= 1;
+        }
+        if a == 0 || !is_p(&body[a - 1], b'(') {
+            continue;
+        }
+        let mut z = k + 1;
+        while z < body.len() && is_qual(&body[z]) {
+            z += 1;
+        }
+        let mut stars = 0;
+        while z < body.len() && (is_p(&body[z], b'*') || is_qual(&body[z])) {
+            if is_p(&body[z], b'*') {
+                stars += 1;
+            }
+            z += 1;
+        }
+        if stars > 0 && z < body.len() && is_p(&body[z], b')') {
+            return Some(r);
+        }
+    }
+    // Alias: `#define A B` / `#define A (B)`
+    let core: Vec<&BodyTok> = body
+        .iter()
+        .filter(|t| !is_p(t, b'(') && !is_p(t, b')'))
+        .collect();
+    if core.len() == 1 {
+        if let Some(r) = ident(core[0]) {
+            if !NOT_TYPE_NAMES.contains(&&text[r.clone()]) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> (ScanResult, Vec<u8>) {
+        let kw = KeywordSet::default();
+        let r = scan(
+            src.as_bytes(),
+            &ScanOptions {
+                keywords: &kw,
+                chunk_size: 0,
+            },
+            |_, _, _| {},
+        );
+        let mut buf = src.as_bytes().to_vec();
+        apply_edits(&mut buf, &r.edits);
+        (r, buf)
+    }
+
+    fn squash(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn names(src: &str, r: &ScanResult) -> Vec<String> {
+        r.macros
+            .iter()
+            .map(|m| src[m.name.clone()].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn macros_found_even_in_broken_code() {
+        let src = "int f( {{{ \n#define A 1\n  #  define B(x) ((x)+1)\n/* #define C 3 */\n// #define D\n#define E \\\n  2\n\"#define F\"\n#define G";
+        let (r, _) = run(src);
+        assert_eq!(names(src, &r), vec!["A", "B", "E", "G"]);
+        assert!(!r.macros[0].function_like);
+        assert!(r.macros[1].function_like);
+    }
+
+    #[test]
+    fn macro_type_hints() {
+        let src = "#define RSCFD0 (*(volatile struct st_rscfd *)0xFFD00000)\n#define CAN0 ((volatile Can_RegType *)0x4000u)\n#define ALIAS RSCFD0\n#define NUM (5u)\n#define P ((unsigned long *)0)\n";
+        let (r, _) = run(src);
+        let hints: Vec<Option<&str>> = r
+            .macros
+            .iter()
+            .map(|m| m.ty.clone().map(|t| &src[t]))
+            .collect();
+        assert_eq!(
+            hints,
+            vec![
+                Some("st_rscfd"),
+                Some("Can_RegType"),
+                Some("RSCFD0"),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn includes() {
+        let src = "#include \"a/b.h\"\n# include <stdio.h>\n#include MACRO\n";
+        let (r, _) = run(src);
+        let inc: Vec<&str> = r.includes.iter().map(|x| &src[x.clone()]).collect();
+        assert_eq!(inc, vec!["a/b.h", "stdio.h"]);
+    }
+
+    #[test]
+    fn neutralize_compiler_keywords() {
+        let src = "__interrupt void isr(void) {}\n__packed struct pk { int x; };\n__no_init char buf[4] @ 0x100;\nvoid g(void) @ \"ROM\" { }\n_Pragma(\"inline\") void h(void);\n";
+        let (_, out) = run(src);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.len(), src.len());
+        assert_eq!(out.lines().count(), src.lines().count());
+        assert_eq!(
+            squash(&out),
+            "void isr(void) {} struct pk { int x; }; char buf[4] ; void g(void) { } void h(void);"
+        );
+    }
+
+    #[test]
+    fn autosar_rewrite() {
+        let src = "FUNC(void, CAN_CODE) Can_Init(P2CONST(Can_ConfigType, AUTOMATIC, CAN_APPL_CONST) Config);\nVAR(uint8, CAN_VAR) st;\ntypedef P2FUNC(void, CAN_APPL_CODE, Cbk_t)(uint8 x);\n";
+        let (_, out) = run(src);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.len(), src.len());
+        assert_eq!(
+            squash(&out),
+            "void Can_Init( Can_ConfigType * Config); uint8 st; typedef void(* Cbk_t)(uint8 x);"
+        );
+    }
+
+    #[test]
+    fn directives_are_not_neutralized() {
+        let src = "#define FUNC(rettype, memclass) rettype\n#define X __interrupt\n";
+        let (r, out) = run(src);
+        assert_eq!(out, src.as_bytes());
+        assert_eq!(r.macros.len(), 2);
+    }
+
+    #[test]
+    fn pragma_asm_blocks_blanked() {
+        let src = "#pragma asm\n  mov r1, r2\n#pragma endasm\nint x;\n";
+        let (_, out) = run(src);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "#pragma asm\n            \n#pragma endasm\nint x;\n");
+    }
+
+    #[test]
+    fn chunk_boundaries_at_top_level() {
+        let mut src = String::new();
+        for i in 0..200 {
+            src.push_str(&format!(
+                "struct s{i} {{\n  int a;\n  int b;\n}};\n#ifdef X\nint v{i};\n#endif\n"
+            ));
+        }
+        let kw = KeywordSet::default();
+        let r = scan(
+            src.as_bytes(),
+            &ScanOptions {
+                keywords: &kw,
+                chunk_size: 500,
+            },
+            |_, _, _| {},
+        );
+        assert!(r.boundaries.len() > 5);
+        for &b in &r.boundaries {
+            let before = &src[..b];
+            assert!(
+                before.ends_with("};\n")
+                    || before.ends_with(";\n")
+                    || before.ends_with("#endif\n")
+                    || before.ends_with("#ifdef X\n"),
+                "{:?}",
+                &before[before.len() - 10..]
+            );
+            // never inside a struct body
+            assert_eq!(before.matches('{').count(), before.matches('}').count());
+        }
+        // conditionals are blanked in chunk mode
+        assert!(r.edits.iter().any(|e| matches!(e, Edit::Blank(_))));
+    }
+
+    #[test]
+    fn identifiers_reported_without_comments_and_strings() {
+        let kw = KeywordSet::default();
+        let src = b"int foo; /* bar */ // baz\n char *s = \"qux\"; L'x'; 0x1F; 1e+5f;";
+        let mut ids = Vec::new();
+        scan(
+            src,
+            &ScanOptions {
+                keywords: &kw,
+                chunk_size: 0,
+            },
+            |i, _, _| ids.push(String::from_utf8_lossy(i).into_owned()),
+        );
+        assert_eq!(ids, vec!["int", "foo", "char", "s"]);
+    }
+
+    #[test]
+    fn user_keywords() {
+        let kw = KeywordSet::new(&["MY_ATTR".into(), "SECTION()".into()], true);
+        let src = b"MY_ATTR SECTION(\".x\") void f(void);";
+        let r = scan(
+            src,
+            &ScanOptions {
+                keywords: &kw,
+                chunk_size: 0,
+            },
+            |_, _, _| {},
+        );
+        let mut buf = src.to_vec();
+        apply_edits(&mut buf, &r.edits);
+        assert_eq!(&buf, b"                      void f(void);");
+    }
+}

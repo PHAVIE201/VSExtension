@@ -1,0 +1,330 @@
+//! Open documents (incremental sync) and their on-demand analysis.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use lsp_types::{Position, TextDocumentContentChangeEvent};
+use tree_sitter::Tree;
+
+use crate::extract::{
+    self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_SIZE, CHUNK_THRESHOLD,
+};
+use crate::lexer::{self, ScanOptions};
+use crate::text::LineIndex;
+
+/// Documents up to this size get live symbols extracted from their text.
+pub const LIVE_SYMBOLS_LIMIT: usize = 8 * 1024 * 1024;
+/// At most this many analyses are kept in memory.
+const MAX_ANALYSES: usize = 4;
+
+pub struct Doc {
+    pub uri: String,
+    pub path: Option<PathBuf>,
+    pub key: Option<String>,
+    pub text: Arc<String>,
+    pub version: i32,
+    pub lang: Lang,
+    analysis: Option<Arc<Analysis>>,
+    last_used: u64,
+}
+
+/// Parsed view of a document version. `buf` is the neutralized text (same
+/// length and line structure as the document).
+pub struct Analysis {
+    pub version: i32,
+    pub buf: Vec<u8>,
+    pub li: LineIndex,
+    /// Whole-document tree (documents up to `CHUNK_THRESHOLD`).
+    pub tree: Option<Tree>,
+    /// Chunk starts for big documents.
+    pub boundaries: Vec<usize>,
+    /// Symbols of the live text (documents up to `LIVE_SYMBOLS_LIMIT`).
+    pub symbols: Option<FileSymbols>,
+    pub includes: Vec<Range<usize>>,
+}
+
+impl Analysis {
+    pub fn build(
+        text: &str,
+        version: i32,
+        lang: Lang,
+        parsers: &mut Parsers,
+        opts: &ExtractOptions,
+    ) -> Analysis {
+        let mut buf = text.as_bytes().to_vec();
+        let cancel = AtomicBool::new(false);
+        if buf.len() <= LIVE_SYMBOLS_LIMIT {
+            let e = extract::extract_with(&mut buf, lang, parsers, opts, &cancel, false, true);
+            let li = LineIndex::new(&buf);
+            return Analysis {
+                version,
+                li,
+                tree: e.tree,
+                boundaries: e.boundaries,
+                symbols: Some(e.symbols),
+                includes: e.includes,
+                buf,
+            };
+        }
+        let scan = lexer::scan(
+            &buf,
+            &ScanOptions {
+                keywords: &opts.keywords,
+                chunk_size: CHUNK_SIZE,
+            },
+            |_, _, _| {},
+        );
+        lexer::apply_edits(&mut buf, &scan.edits);
+        let li = LineIndex::new(&buf);
+        Analysis {
+            version,
+            li,
+            tree: None,
+            boundaries: scan.boundaries,
+            symbols: None,
+            includes: scan.includes,
+            buf,
+        }
+    }
+
+    /// A syntax tree covering `offset`: the whole-document tree, or a freshly
+    /// parsed top-level chunk of a big document. Returns (tree, base offset).
+    pub fn tree_at(
+        &self,
+        offset: usize,
+        lang: Lang,
+        parsers: &mut Parsers,
+        opts: &ExtractOptions,
+    ) -> Option<(TreeRef<'_>, usize)> {
+        if let Some(t) = &self.tree {
+            return Some((TreeRef::Borrowed(t), 0));
+        }
+        if self.buf.len() <= CHUNK_THRESHOLD && self.boundaries.is_empty() {
+            return None;
+        }
+        let i = self.boundaries.partition_point(|&b| b <= offset);
+        let start = if i == 0 { 0 } else { self.boundaries[i - 1] };
+        let end = self.boundaries.get(i).copied().unwrap_or(self.buf.len());
+        let (tree, _) =
+            parsers.parse(&self.buf[start..end], lang, opts, &AtomicBool::new(false))?;
+        Some((TreeRef::Owned(tree), start))
+    }
+}
+
+pub enum TreeRef<'a> {
+    Borrowed(&'a Tree),
+    Owned(Tree),
+}
+
+impl TreeRef<'_> {
+    pub fn get(&self) -> &Tree {
+        match self {
+            TreeRef::Borrowed(t) => t,
+            TreeRef::Owned(t) => t,
+        }
+    }
+}
+
+/// Byte offset of an LSP position in a UTF-8 string, on a char boundary.
+pub fn offset_at(text: &str, pos: Position) -> usize {
+    let b = text.as_bytes();
+    let mut line = 0u32;
+    let mut i = 0usize;
+    while line < pos.line {
+        match memchr::memchr2(b'\n', b'\r', &b[i..]) {
+            None => return b.len(),
+            Some(p) => {
+                let at = i + p;
+                i = if b[at] == b'\r' && at + 1 < b.len() && b[at + 1] == b'\n' {
+                    at + 2
+                } else {
+                    at + 1
+                };
+                line += 1;
+            }
+        }
+    }
+    let end = memchr::memchr2(b'\n', b'\r', &b[i..]).map_or(b.len(), |p| i + p);
+    let mut units = 0u32;
+    for (k, ch) in text[i..end].char_indices() {
+        if units >= pos.character {
+            return i + k;
+        }
+        units += ch.len_utf16() as u32;
+        if units > pos.character {
+            return i + k; // inside a surrogate pair
+        }
+    }
+    end
+}
+
+impl Doc {
+    pub fn new(uri: String, text: String, version: i32) -> Doc {
+        let path = crate::uri::uri_to_path(&uri);
+        let key = path.as_deref().map(crate::uri::path_key);
+        let lang = extract::lang_for_path(&uri);
+        Doc {
+            uri,
+            path,
+            key,
+            text: Arc::new(text),
+            version,
+            lang,
+            analysis: None,
+            last_used: 0,
+        }
+    }
+
+    pub fn apply(&mut self, change: TextDocumentContentChangeEvent) {
+        let text = Arc::make_mut(&mut self.text);
+        match change.range {
+            None => *text = change.text,
+            Some(r) => {
+                let s = offset_at(text, r.start);
+                let e = offset_at(text, r.end).max(s);
+                text.replace_range(s..e, &change.text);
+            }
+        }
+        self.analysis = None;
+    }
+
+    pub fn offset(&self, pos: Position) -> usize {
+        offset_at(&self.text, pos)
+    }
+}
+
+#[derive(Default)]
+pub struct Docs {
+    pub docs: HashMap<String, Doc>,
+    tick: u64,
+}
+
+impl Docs {
+    pub fn get(&self, uri: &str) -> Option<&Doc> {
+        self.docs.get(uri)
+    }
+
+    pub fn by_key(&self, key: &str) -> Option<&Doc> {
+        self.docs.values().find(|d| d.key.as_deref() == Some(key))
+    }
+
+    pub fn open(&mut self, uri: String, text: String, version: i32) {
+        self.docs.insert(uri.clone(), Doc::new(uri, text, version));
+    }
+
+    pub fn close(&mut self, uri: &str) {
+        self.docs.remove(uri);
+    }
+
+    pub fn change(
+        &mut self,
+        uri: &str,
+        version: i32,
+        changes: Vec<TextDocumentContentChangeEvent>,
+    ) {
+        if let Some(d) = self.docs.get_mut(uri) {
+            for c in changes {
+                d.apply(c);
+            }
+            d.version = version;
+        }
+    }
+
+    /// Analysis of the current version of a document (cached).
+    pub fn analysis(
+        &mut self,
+        uri: &str,
+        parsers: &mut Parsers,
+        opts: &ExtractOptions,
+    ) -> Option<Arc<Analysis>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let d = self.docs.get_mut(uri)?;
+        d.last_used = tick;
+        if let Some(a) = &d.analysis {
+            if a.version == d.version {
+                return Some(a.clone());
+            }
+        }
+        let a = Arc::new(Analysis::build(&d.text, d.version, d.lang, parsers, opts));
+        d.analysis = Some(a.clone());
+        // Keep only the most recently used analyses.
+        let mut with: Vec<(u64, String)> = self
+            .docs
+            .values()
+            .filter(|d| d.analysis.is_some())
+            .map(|d| (d.last_used, d.uri.clone()))
+            .collect();
+        if with.len() > MAX_ANALYSES {
+            with.sort();
+            for (_, u) in &with[..with.len() - MAX_ANALYSES] {
+                if let Some(d) = self.docs.get_mut(u) {
+                    d.analysis = None;
+                }
+            }
+        }
+        Some(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::Range as LRange;
+
+    fn ch(sl: u32, sc: u32, el: u32, ec: u32, t: &str) -> TextDocumentContentChangeEvent {
+        TextDocumentContentChangeEvent {
+            range: Some(LRange::new(Position::new(sl, sc), Position::new(el, ec))),
+            range_length: None,
+            text: t.into(),
+        }
+    }
+
+    #[test]
+    fn incremental_edits() {
+        let mut d = Doc::new("file:///x/a.c".into(), "int a;\r\nint 😀b;\n".into(), 1);
+        d.apply(ch(0, 4, 0, 5, "alpha"));
+        assert_eq!(d.text.as_str(), "int alpha;\r\nint 😀b;\n");
+        // after the emoji: 4 + 2 units
+        d.apply(ch(1, 6, 1, 7, "beta"));
+        assert_eq!(d.text.as_str(), "int alpha;\r\nint 😀beta;\n");
+        d.apply(ch(2, 0, 2, 0, "int c;"));
+        assert_eq!(d.text.as_str(), "int alpha;\r\nint 😀beta;\nint c;");
+        d.apply(TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: "x".into(),
+        });
+        assert_eq!(d.text.as_str(), "x");
+        // Out of range positions clamp.
+        d.apply(ch(5, 5, 9, 9, "y"));
+        assert_eq!(d.text.as_str(), "xy");
+    }
+
+    #[test]
+    fn offsets() {
+        assert_eq!(offset_at("ab\ncd", Position::new(1, 1)), 4);
+        assert_eq!(offset_at("ab\ncd", Position::new(0, 9)), 2);
+        assert_eq!(offset_at("😀x", Position::new(0, 1)), 0);
+        assert_eq!(offset_at("😀x", Position::new(0, 2)), 4);
+    }
+
+    #[test]
+    fn analysis_cache_is_bounded() {
+        let mut docs = Docs::default();
+        let mut p = Parsers::new();
+        let o = ExtractOptions::default();
+        for i in 0..6 {
+            let u = format!("file:///d{i}.c");
+            docs.open(u.clone(), "int x;".into(), 1);
+            assert!(docs.analysis(&u, &mut p, &o).unwrap().tree.is_some());
+        }
+        assert_eq!(
+            docs.docs.values().filter(|d| d.analysis.is_some()).count(),
+            MAX_ANALYSES
+        );
+    }
+}
