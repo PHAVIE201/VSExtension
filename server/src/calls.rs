@@ -137,11 +137,11 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
         if live_keys.contains(&f.key.as_str()) {
             continue;
         }
-        let caller = ix.name_str(s.container());
-        let g = find(&mut groups, &f.key, caller);
-        if groups.len() > MAX_ITEMS * 4 {
+        if groups.len() >= MAX_ITEMS * 4 {
             break;
         }
+        let caller = ix.name_str(s.container());
+        let g = find(&mut groups, &f.key, caller);
         let gr = &mut groups[g];
         if gr.uri.is_none() {
             gr.uri = file_uri(f);
@@ -193,8 +193,8 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
         .into_iter()
         .filter_map(|g| {
             let uri = g.uri?;
-            let (line, col) =
-                g.at.unwrap_or_else(|| (g.ranges[0].start.line, g.ranges[0].start.character));
+            let first = g.ranges.first()?;
+            let (line, col) = g.at.unwrap_or((first.start.line, first.start.character));
             Some(CallHierarchyIncomingCall {
                 from: item(&g.caller, uri, line, col, g.detail),
                 from_ranges: g.ranges,

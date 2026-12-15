@@ -587,8 +587,11 @@ pub struct FallbackJob {
 
 pub const FALLBACK_MAX_RESULTS: usize = 20;
 /// Work limits of one fallback search.
-const FALLBACK_MAX_FILES: usize = 400;
-const FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_millis(40);
+const FALLBACK_MAX_FILES: usize = 200;
+/// Stop when this many files had no top-level occurrence at all (a name
+/// used everywhere inside functions, defined by the build system).
+const FALLBACK_GIVE_UP_FILES: usize = 64;
+const FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Top-level occurrences of `name` in `text`: (line, column, class) where
 /// class 0 = the line starts with a definition macro, 1 = other code,
@@ -689,6 +692,7 @@ pub fn fallback_definitions(
         let best_found = found.iter().filter(|f| f.0 == 0).count();
         if best_found >= FALLBACK_MAX_RESULTS
             || order >= FALLBACK_MAX_FILES
+            || (order >= FALLBACK_GIVE_UP_FILES && found.is_empty())
             || started.elapsed() > FALLBACK_BUDGET
             || cancel.load(Ordering::Relaxed)
         {

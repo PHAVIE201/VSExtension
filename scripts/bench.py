@@ -6,6 +6,7 @@ Measures, through the real LSP protocol:
   * peak and idle memory of the server process (Linux: /proc)
   * idle CPU usage over a few seconds after indexing
   * Go to Definition latency (p50 / p95 / max) for random identifiers
+  * hover and call hierarchy (prepare + incoming + outgoing) latency
   * restart time with the disk cache (initialize -> "ready")
 
 Usage:
@@ -216,6 +217,35 @@ def main():
             "p95_ms": round(lat[int(len(lat) * 0.95) - 1], 2),
             "max_ms": round(lat[-1], 2),
         }
+        # Hover and call hierarchy on the same positions (second pass).
+        def pct(v):
+            v.sort()
+            return {"queries": len(v), "p50_ms": round(statistics.median(v), 2),
+                    "p95_ms": round(v[int(len(v) * 0.95) - 1], 2), "max_ms": round(v[-1], 2)}
+        hov, chl, with_hover, with_items = [], [], 0, 0
+        for path, text, li, col in qs[:400]:
+            u = uri(path)
+            if u not in opened:
+                lsp.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "c", "version": 1, "text": text}})
+                opened[u] = True
+                while len(opened) > 20:
+                    old = next(iter(opened))
+                    del opened[old]
+                    lsp.notify("textDocument/didClose", {"textDocument": {"uri": old}})
+            pos = {"textDocument": {"uri": u}, "position": {"line": li, "character": col}}
+            t = time.perf_counter()
+            h = lsp.request("textDocument/hover", pos)
+            hov.append((time.perf_counter() - t) * 1000)
+            with_hover += 1 if h else 0
+            t = time.perf_counter()
+            items = lsp.request("textDocument/prepareCallHierarchy", pos)
+            if items:
+                with_items += 1
+                lsp.request("callHierarchy/incomingCalls", {"item": items[0]})
+                lsp.request("callHierarchy/outgoingCalls", {"item": items[0]})
+            chl.append((time.perf_counter() - t) * 1000)
+        res["hover"] = dict(pct(hov), with_result=with_hover)
+        res["call_hierarchy"] = dict(pct(chl), with_items=with_items)
         # register-field query in a big header context
         ws_t = time.perf_counter()
         lsp.request("workspace/symbol", {"query": "Func1"})
