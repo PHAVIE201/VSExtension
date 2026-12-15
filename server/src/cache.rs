@@ -132,10 +132,7 @@ impl<T: Read> R<T> {
         while left > 0 {
             let k = left.min(1 << 16);
             let b = self.bytes(k * 4)?;
-            out.extend(
-                b.chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-            );
+            out.extend(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
             left -= k;
         }
         Ok(out)
@@ -293,8 +290,10 @@ fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
         let nb = r.len(8)?;
         let raw = r.bytes(nb * 8)?;
         let bits: Box<[u64]> = raw
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
             .collect();
         if dir as usize >= dirs.len() {
             return Err(bad("bad dir"));
@@ -318,9 +317,10 @@ fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
     while left > 0 {
         let k = left.min(4096);
         let b = r.bytes(k * SYM_BYTES)?;
-        for c in b.chunks_exact(SYM_BYTES) {
-            let v = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-            let s = Sym::from_raw([v(0), v(4), v(8), v(12)], names_len)
+        for c in b.as_chunks::<SYM_BYTES>().0 {
+            let w = c.as_chunks::<4>().0;
+            let v = |i: usize| u32::from_le_bytes(w[i]);
+            let s = Sym::from_raw([v(0), v(1), v(2), v(3)], names_len)
                 .ok_or_else(|| bad("bad symbol"))?;
             syms.push(s);
         }

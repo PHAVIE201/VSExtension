@@ -14,13 +14,10 @@ fn mix(a: u64, b: u64) -> u64 {
 /// Fast 64-bit hash of a byte string.
 pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = K ^ (bytes.len() as u64).wrapping_mul(0xA076_1D64_78BD_642F);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(c);
-        h = mix(h ^ u64::from_le_bytes(w), 0xE703_7ED1_A0B4_28DB);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for c in chunks {
+        h = mix(h ^ u64::from_le_bytes(*c), 0xE703_7ED1_A0B4_28DB);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut w = [0u8; 8];
         w[..rem.len()].copy_from_slice(rem);
@@ -62,13 +59,10 @@ impl Checksum {
                 self.len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(8);
-        for c in &mut chunks {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(c);
-            self.h = mix(self.h ^ u64::from_le_bytes(w), 0xE703_7ED1_A0B4_28DB);
+        let (chunks, rem) = data.as_chunks::<8>();
+        for c in chunks {
+            self.h = mix(self.h ^ u64::from_le_bytes(*c), 0xE703_7ED1_A0B4_28DB);
         }
-        let rem = chunks.remainder();
         self.buf[..rem.len()].copy_from_slice(rem);
         self.len = rem.len();
     }
