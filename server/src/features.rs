@@ -54,10 +54,10 @@ pub fn document_symbols(an: &Analysis, ix: &Index, doc_key: Option<&str>) -> Vec
         if matches!(s.kind(), SymKind::Field | SymKind::EnumConst) {
             continue;
         }
-        let name = ix.name_str(s.name);
+        let name = ix.name_str(s.name());
         let r = Range::new(
-            Position::new(s.line, s.col()),
-            Position::new(s.line, s.col() + utf16_len(name) as u32),
+            Position::new(s.line(), s.col()),
+            Position::new(s.line(), s.col() + utf16_len(name) as u32),
         );
         out.push(DocumentSymbol {
             name: lossy(name),
@@ -240,17 +240,17 @@ pub fn workspace_symbols(
             if !s.def() && has_def(s.kind()) {
                 continue; // prototypes/externs only when there is no definition
             }
-            let Some(f) = ix.file(s.file) else { continue };
-            let name = ix.name_str(s.name);
+            let Some(f) = ix.file_of(i) else { continue };
+            let name = ix.name_str(s.name());
             let Some(l) = loc(
                 &path_to_uri(Path::new(&f.path)),
-                s.line,
+                s.line(),
                 s.col(),
                 utf16_len(name) as u32,
             ) else {
                 continue;
             };
-            let container = ix.name_str(s.container);
+            let container = ix.name_str(s.container());
             out.push(WorkspaceSymbol {
                 name: lossy(name),
                 kind: s.kind().lsp(),
@@ -371,8 +371,8 @@ pub fn references(
         } else {
             ix.lookup(&job.name)
                 .into_iter()
-                .filter_map(|i| ix.syms.get(i))
-                .filter_map(|s| ix.file(s.file).map(|f| (f.key.clone(), s.line, s.col())))
+                .filter_map(|i| Some((ix.syms.get(i)?, ix.file_of(i)?)))
+                .map(|(s, f)| (f.key.clone(), s.line(), s.col()))
                 .collect()
         };
         (files, decls)

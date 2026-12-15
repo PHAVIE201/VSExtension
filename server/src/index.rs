@@ -2,9 +2,10 @@
 //!
 //! Layout (chosen for a small footprint on repos with millions of symbols):
 //! * every string (symbol name, container, type) is interned once;
-//! * symbols live in one `Vec<Sym>` (28 bytes each) where each file owns a
-//!   contiguous range; per-name chains (`heads` + `Sym::next`) give O(k)
-//!   lookup by name;
+//! * symbols live in one chunked array (`Sym`, 24 bytes each) where each
+//!   file owns a contiguous range; the owning file is found by binary search
+//!   over the ranges (no per-symbol file id); per-name chains (`heads` +
+//!   `Sym::next`) give O(k) lookup by name;
 //! * replacing a file appends its new symbols and abandons the old range
 //!   (liveness = "inside the file's current range"); the garbage is
 //!   compacted away once it grows large.
@@ -18,18 +19,29 @@ use crate::extract::FileSymbols;
 use crate::symbols::{Bloom, Interner, SymKind};
 
 pub const NONE: u32 = u32::MAX;
-const COL_BITS: u32 = 27;
-const COL_MAX: u32 = (1 << COL_BITS) - 1;
 
+/// Interned ids (name, container, type) use 26 bits: up to 67M distinct
+/// strings. The 6 spare bits of each of the three id words hold 18 bits of
+/// column.
+const ID_BITS: u32 = 26;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+/// Number of distinct strings the index can hold.
+pub const MAX_NAMES: usize = 1 << ID_BITS;
+const LINE_BITS: u32 = 27;
+const LINE_MAX: u32 = (1 << LINE_BITS) - 1;
+const COL_MAX: u32 = (1 << 18) - 1;
+
+/// One symbol: 20 bytes.
+///
+/// * `w[0]` name id | col bits 0..6
+/// * `w[1]` line (27 bits) | kind (4 bits) | def (1 bit)
+/// * `w[2]` container id | col bits 6..12
+/// * `w[3]` type id | col bits 12..18
+///
+/// Lines past 134M and columns past 262143 are clamped (pathological files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sym {
-    pub name: u32,
-    pub file: u32,
-    pub line: u32,
-    /// col (27 bits) | kind (4 bits) | def (1 bit)
-    packed: u32,
-    pub container: u32,
-    pub ty: u32,
+    w: [u32; 4],
     next: u32,
 }
 
@@ -37,7 +49,6 @@ impl Sym {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: u32,
-        file: u32,
         line: u32,
         col: u32,
         kind: SymKind,
@@ -45,47 +56,68 @@ impl Sym {
         container: u32,
         ty: u32,
     ) -> Sym {
-        let packed = (col.min(COL_MAX) << 5) | ((kind as u32) << 1) | def as u32;
+        debug_assert!(name <= ID_MASK && container <= ID_MASK && ty <= ID_MASK);
+        let col = col.min(COL_MAX);
         Sym {
-            name,
-            file,
-            line,
-            packed,
-            container,
-            ty,
+            w: [
+                (name & ID_MASK) | (col & 63) << ID_BITS,
+                line.min(LINE_MAX) | (kind as u32) << LINE_BITS | (def as u32) << 31,
+                (container & ID_MASK) | (col >> 6 & 63) << ID_BITS,
+                (ty & ID_MASK) | (col >> 12 & 63) << ID_BITS,
+            ],
             next: NONE,
         }
     }
+    #[inline]
+    pub fn name(&self) -> u32 {
+        self.w[0] & ID_MASK
+    }
+    #[inline]
+    pub fn line(&self) -> u32 {
+        self.w[1] & LINE_MAX
+    }
+    #[inline]
     pub fn col(&self) -> u32 {
-        self.packed >> 5
+        self.w[0] >> ID_BITS | (self.w[2] >> ID_BITS) << 6 | (self.w[3] >> ID_BITS) << 12
     }
+    #[inline]
     pub fn kind(&self) -> SymKind {
-        SymKind::from_u8(((self.packed >> 1) & 0xF) as u8).unwrap_or(SymKind::Variable)
+        SymKind::from_u8((self.w[1] >> LINE_BITS & 0xF) as u8).unwrap_or(SymKind::Variable)
     }
+    #[inline]
     pub fn def(&self) -> bool {
-        self.packed & 1 == 1
+        self.w[1] >> 31 == 1
     }
-    pub(crate) fn packed(&self) -> u32 {
-        self.packed
+    #[inline]
+    pub fn container(&self) -> u32 {
+        self.w[2] & ID_MASK
     }
-    pub(crate) fn from_packed(
-        name: u32,
-        file: u32,
-        line: u32,
-        packed: u32,
-        container: u32,
-        ty: u32,
-    ) -> Option<Sym> {
-        SymKind::from_u8(((packed >> 1) & 0xF) as u8)?;
-        Some(Sym {
+    #[inline]
+    pub fn ty(&self) -> u32 {
+        self.w[3] & ID_MASK
+    }
+    /// Same symbol with renumbered strings (compaction).
+    fn with_ids(&self, name: u32, container: u32, ty: u32) -> Sym {
+        Sym::new(
             name,
-            file,
-            line,
-            packed,
+            self.line(),
+            self.col(),
+            self.kind(),
+            self.def(),
             container,
             ty,
-            next: NONE,
-        })
+        )
+    }
+    /// Serialized form (cache).
+    pub(crate) fn raw(&self) -> [u32; 4] {
+        self.w
+    }
+    /// From the serialized form; `None` if invalid for `names` strings.
+    pub(crate) fn from_raw(w: [u32; 4], names: usize) -> Option<Sym> {
+        SymKind::from_u8((w[1] >> LINE_BITS & 0xF) as u8)?;
+        let s = Sym { w, next: NONE };
+        let n = names as u32;
+        (s.name() < n && s.container() < n && s.ty() < n).then_some(s)
     }
 }
 
@@ -164,6 +196,10 @@ pub struct Index {
     pub syms: SymStore,
     pub files: Vec<FileRec>,
     by_key: HashMap<String, u32>,
+    /// `(sym_start, file id)` of every symbol range ever handed out, sorted
+    /// by start (ranges are only appended; stale ones point at a file whose
+    /// current range differs, so their symbols read as dead).
+    ranges: Vec<(u32, u32)>,
     pub dirs: Interner,
     dead: usize,
     live_files: usize,
@@ -189,6 +225,9 @@ pub struct Stats {
     pub symbols: usize,
     pub names: usize,
     pub dead_symbols: usize,
+    pub sym_bytes: usize,
+    pub name_bytes: usize,
+    pub file_bytes: usize,
     pub heap_bytes: usize,
 }
 
@@ -221,15 +260,23 @@ impl Index {
         self.live_files
     }
 
+    /// Id of the file whose range holds symbol `idx` (live or not).
+    #[inline]
+    fn owner(&self, idx: u32) -> Option<u32> {
+        let i = self.ranges.partition_point(|r| r.0 <= idx);
+        self.ranges.get(i.checked_sub(1)?).map(|r| r.1)
+    }
+
+    /// The live file that owns symbol `idx`.
+    #[inline]
+    pub fn file_of(&self, idx: u32) -> Option<&FileRec> {
+        let f = self.files.get(self.owner(idx)? as usize)?;
+        (f.live && idx >= f.sym_start && idx - f.sym_start < f.sym_len).then_some(f)
+    }
+
     #[inline]
     pub fn is_live(&self, idx: u32) -> bool {
-        let Some(s) = self.syms.get(idx) else {
-            return false;
-        };
-        match self.files.get(s.file as usize) {
-            Some(f) => f.live && idx >= f.sym_start && idx < f.sym_start + f.sym_len,
-            None => false,
-        }
+        self.file_of(idx).is_some()
     }
 
     /// Live symbols with this name (most recently added first).
@@ -276,7 +323,7 @@ impl Index {
         let Some(s) = self.syms.get_mut(idx) else {
             return;
         };
-        let name = s.name as usize;
+        let name = s.name() as usize;
         if self.heads.len() <= name {
             self.heads.resize(self.names.len().max(name + 1), NONE);
         }
@@ -320,23 +367,43 @@ impl Index {
         let local = &f.symbols.strings;
         let mut map = vec![NONE; local.len()];
         map[0] = 0;
-        let mut gid = |names: &mut Interner, l: u32| -> u32 {
-            let slot = &mut map[l as usize];
+        let mut full = false;
+        // Global id of a local string; `None` once the id space is full.
+        let mut gid = |names: &mut Interner, l: u32| -> Option<u32> {
+            let slot = map.get_mut(l as usize)?;
             if *slot == NONE {
-                *slot = names.intern(local.resolve(l));
+                let text = local.resolve(l);
+                *slot = match names.get(text) {
+                    Some(id) => id,
+                    None if names.len() < MAX_NAMES => names.intern(text),
+                    None => {
+                        full = true;
+                        return None;
+                    }
+                };
             }
-            *slot
+            Some(*slot)
         };
         let start = self.syms.len() as u32;
         for s in &f.symbols.syms {
-            let name = gid(&mut self.names, s.name);
-            let container = gid(&mut self.names, s.container);
-            let ty = gid(&mut self.names, s.ty);
-            self.syms.push(Sym::new(
-                name, id, s.line, s.col, s.kind, s.def, container, ty,
-            ));
+            let Some(name) = gid(&mut self.names, s.name) else {
+                continue;
+            };
+            let container = gid(&mut self.names, s.container).unwrap_or(0);
+            let ty = gid(&mut self.names, s.ty).unwrap_or(0);
+            self.syms
+                .push(Sym::new(name, s.line, s.col, s.kind, s.def, container, ty));
+        }
+        if full {
+            crate::log_error!(
+                "too many distinct names: some symbols of {} skipped",
+                f.path
+            );
         }
         let end = self.syms.len() as u32;
+        if end > start {
+            self.ranges.push((start, id));
+        }
         if self.heads.len() < self.names.len() {
             self.heads.resize(self.names.len(), NONE);
         }
@@ -409,6 +476,7 @@ impl Index {
         let mut syms = SymStore::default();
         let mut files = Vec::with_capacity(self.live_files);
         let mut by_key = HashMap::with_capacity(self.live_files);
+        let mut ranges = Vec::with_capacity(self.live_files);
         let old_names = std::mem::take(&mut self.names);
         let mut remap = |id: u32, names: &mut Interner| -> u32 {
             let slot = &mut name_map[id as usize];
@@ -424,13 +492,13 @@ impl Index {
             let new_id = files.len() as u32;
             let start = syms.len() as u32;
             for s in self.syms.range(f.sym_start, f.sym_len) {
-                let mut n = *s;
-                n.name = remap(s.name, &mut names);
-                n.container = remap(s.container, &mut names);
-                n.ty = remap(s.ty, &mut names);
-                n.file = new_id;
-                n.next = NONE;
-                syms.push(n);
+                let name = remap(s.name(), &mut names);
+                let container = remap(s.container(), &mut names);
+                let ty = remap(s.ty(), &mut names);
+                syms.push(s.with_ids(name, container, ty));
+            }
+            if syms.len() as u32 > start {
+                ranges.push((start, new_id));
             }
             by_key.insert(f.key.clone(), new_id);
             files.push(FileRec {
@@ -443,6 +511,7 @@ impl Index {
         self.syms = syms;
         self.files = files;
         self.by_key = by_key;
+        self.ranges = ranges;
         self.dead = 0;
         self.relink();
     }
@@ -465,6 +534,7 @@ impl Index {
         let mut by_key = HashMap::with_capacity(files.len());
         let mut live_files = 0;
         let mut covered = 0usize;
+        let mut ranges = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
             if (f.sym_start as usize + f.sym_len as usize) > syms.len() {
                 return None;
@@ -473,13 +543,18 @@ impl Index {
                 live_files += 1;
                 covered += f.sym_len as usize;
                 by_key.insert(f.key.clone(), i as u32);
+                if f.sym_len > 0 {
+                    ranges.push((f.sym_start, i as u32));
+                }
             }
         }
-        let n = names.len() as u32;
-        for s in syms.chunks.iter().flatten() {
-            if s.name >= n || s.container >= n || s.ty >= n || s.file as usize >= files.len() {
-                return None;
-            }
+        ranges.sort_unstable();
+        // Live ranges must not overlap.
+        if ranges
+            .windows(2)
+            .any(|w| w[0].0 + files[w[0].1 as usize].sym_len > w[1].0)
+        {
+            return None;
         }
         let mut idx = Index {
             dead: syms.len().saturating_sub(covered),
@@ -488,6 +563,7 @@ impl Index {
             syms,
             files,
             by_key,
+            ranges,
             live_files,
             heads: Vec::new(),
             generation: 0,
@@ -502,6 +578,7 @@ impl Index {
         self.files.shrink_to_fit();
         self.names.shrink_to_fit();
         self.by_key.shrink_to_fit();
+        self.ranges.shrink_to_fit();
     }
 
     pub fn stats(&self) -> Stats {
@@ -526,6 +603,9 @@ impl Index {
                 + self.names.heap_bytes()
                 + self.dirs.heap_bytes()
                 + files_bytes,
+            sym_bytes: self.syms.heap_bytes(),
+            name_bytes: self.heads.capacity() * 4 + self.names.heap_bytes(),
+            file_bytes: files_bytes + self.dirs.heap_bytes(),
         }
     }
 }
@@ -600,8 +680,7 @@ mod tests {
         assert_eq!(ix.syms.len(), 1);
         assert_eq!(ix.lookup(b"baz").len(), 1);
         assert_eq!(ix.names.get(b"foo"), None);
-        let s = *ix.syms.get(ix.lookup(b"baz")[0]).unwrap();
-        assert_eq!(ix.file(s.file).unwrap().key, "/d/a.c");
+        assert_eq!(ix.file_of(ix.lookup(b"baz")[0]).unwrap().key, "/d/a.c");
         add(&mut ix, "/d/b.c", "int foo;");
         assert_eq!(ix.lookup(b"foo").len(), 1);
     }
@@ -621,16 +700,62 @@ mod tests {
 
     #[test]
     fn packed_fields() {
-        let s = Sym::new(1, 2, 3, 123456, SymKind::EnumConst, true, 4, 5);
+        let s = Sym::new(1, 3, 123456, SymKind::EnumConst, true, 4, 5);
         assert_eq!(
-            (s.col(), s.kind(), s.def()),
-            (123456, SymKind::EnumConst, true)
+            (
+                s.name(),
+                s.line(),
+                s.col(),
+                s.kind(),
+                s.def(),
+                s.container(),
+                s.ty()
+            ),
+            (1, 3, 123456, SymKind::EnumConst, true, 4, 5)
         );
-        let s = Sym::new(1, 2, 3, u32::MAX, SymKind::Namespace, false, 4, 5);
+        let max = ID_MASK;
+        let s = Sym::new(max, u32::MAX, u32::MAX, SymKind::Namespace, false, max, max);
         assert_eq!(
-            (s.col(), s.kind(), s.def()),
-            (COL_MAX, SymKind::Namespace, false)
+            (
+                s.name(),
+                s.line(),
+                s.col(),
+                s.kind(),
+                s.def(),
+                s.container(),
+                s.ty()
+            ),
+            (max, LINE_MAX, COL_MAX, SymKind::Namespace, false, max, max)
         );
+        for col in [0, 1, 63, 64, 4095, 4096, 200_000, COL_MAX] {
+            let s = Sym::new(7, 9, col, SymKind::Macro, true, 0, 0);
+            assert_eq!((s.col(), s.name(), s.line()), (col, 7, 9));
+            assert_eq!(Sym::from_raw(s.raw(), 8), Some(s));
+            assert_eq!(Sym::from_raw(s.raw(), 7), None);
+        }
+        assert_eq!(std::mem::size_of::<Sym>(), 20);
+    }
+
+    #[test]
+    fn file_of_follows_replacements() {
+        let mut ix = Index::new();
+        add(&mut ix, "/d/a.c", "int a1; int a2;");
+        add(&mut ix, "/d/empty.c", "");
+        add(&mut ix, "/d/b.c", "int b1;");
+        add(&mut ix, "/d/a.c", "int a3;");
+        let key = |n: &[u8]| -> Vec<String> {
+            ix.lookup(n)
+                .iter()
+                .map(|&i| ix.file_of(i).unwrap().key.clone())
+                .collect()
+        };
+        assert_eq!(key(b"a1"), Vec::<String>::new());
+        assert_eq!(key(b"a3"), vec!["/d/a.c".to_string()]);
+        assert_eq!(key(b"b1"), vec!["/d/b.c".to_string()]);
+        for i in 0..ix.syms.len() as u32 {
+            assert_eq!(ix.is_live(i), i >= 2, "symbol {i}");
+        }
+        assert!(ix.file_of(ix.syms.len() as u32).is_none());
     }
 
     #[test]

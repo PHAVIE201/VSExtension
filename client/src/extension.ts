@@ -114,7 +114,7 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
       windowsHide: true,
       stdio: "pipe",
       cwd: path.dirname(bin),
-      env: { ...process.env, RUST_BACKTRACE: "0" },
+      env: serverEnv(),
     });
     if (cfg().get<boolean>("lowPriority", true) && child.pid !== undefined) {
       try {
@@ -279,4 +279,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export async function deactivate(): Promise<void> {
   await stop();
+}
+
+/**
+ * Environment of the server process. On Linux, glibc's malloc is told to
+ * return freed memory to the OS promptly (fixed mmap/trim thresholds): it
+ * otherwise keeps ~100 MB of indexing garbage mapped forever. Windows and
+ * macOS allocators need no tuning. Values the user already set win.
+ */
+function serverEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, RUST_BACKTRACE: "0" };
+  if (process.platform === "linux") {
+    env.MALLOC_MMAP_THRESHOLD_ ??= "262144";
+    env.MALLOC_TRIM_THRESHOLD_ ??= "262144";
+  }
+  return env;
 }

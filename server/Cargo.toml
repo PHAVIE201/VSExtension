@@ -2,7 +2,7 @@
 name = "c-nav-lite-server"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "MIT"
 description = "Lightweight tag-parser style Go to Definition language server for embedded C/C++"
 repository = "https://github.com/PHAVIE201/VSExtension"
@@ -33,7 +33,7 @@ tree-sitter-c = "0.24"
 tree-sitter-cpp = { version = "0.23", optional = true }
 ignore = "0.4"
 globset = "0.4"
-hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 memchr = "2"
 
 [dev-dependencies]

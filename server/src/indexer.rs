@@ -557,7 +557,9 @@ impl Indexer {
                 size: p.found.size,
                 deprioritized: p.found.deprioritized,
                 symbols: &symbols,
-                bloom: p.bloom,
+                // Re-allocate on this thread: long-lived data must not pin
+                // pages of the (short-lived) parse threads' heaps.
+                bloom: p.bloom.clone(),
             });
         }
         drop(ix);

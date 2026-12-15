@@ -18,7 +18,9 @@ use crate::index::{FileRec, Index, Sym};
 use crate::symbols::{Bloom, Interner};
 
 const MAGIC: &[u8; 8] = b"CNAVLITE";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+/// Serialized symbol: `Sym::raw` (4 words).
+const SYM_BYTES: usize = 16;
 pub const CACHE_FILE: &str = "c-nav-lite.index";
 const MAX_LEN: u64 = 1 << 34;
 
@@ -169,10 +171,6 @@ pub fn save(path: &Path, index: &Index, header: &Header) -> io::Result<u64> {
         }
         // Only live files are written; symbols are renumbered accordingly.
         let live: Vec<(u32, &FileRec)> = index.live_files().collect();
-        let mut new_id = vec![u32::MAX; index.files.len()];
-        for (k, (id, _)) in live.iter().enumerate() {
-            new_id[*id as usize] = k as u32;
-        }
         w.u64(live.len() as u64)?;
         let mut start = 0u32;
         for (_, f) in &live {
@@ -193,20 +191,13 @@ pub fn save(path: &Path, index: &Index, header: &Header) -> io::Result<u64> {
             start += f.sym_len;
         }
         w.u64(start as u64)?;
-        let mut buf = Vec::with_capacity(24 * 4096);
+        let mut buf = Vec::with_capacity(SYM_BYTES * 4096);
         for (_, f) in &live {
             for s in index.syms.range(f.sym_start, f.sym_len) {
-                for v in [
-                    s.name,
-                    new_id[s.file as usize],
-                    s.line,
-                    s.packed(),
-                    s.container,
-                    s.ty,
-                ] {
+                for v in s.raw() {
                     buf.extend_from_slice(&v.to_le_bytes());
                 }
-                if buf.len() >= 24 * 4096 {
+                if buf.len() >= SYM_BYTES * 4096 {
                     w.bytes(&buf)?;
                     buf.clear();
                 }
@@ -299,15 +290,15 @@ pub fn load(path: &Path, expected_fingerprint: u64) -> io::Result<(Index, Header
             live: true,
         });
     }
-    let nsyms = r.len(24)?;
+    let nsyms = r.len(SYM_BYTES as u64)?;
     let mut syms = crate::index::SymStore::default();
     let mut left = nsyms;
     while left > 0 {
         let k = left.min(4096);
-        let b = r.bytes(k * 24)?;
-        for c in b.chunks_exact(24) {
+        let b = r.bytes(k * SYM_BYTES)?;
+        for c in b.chunks_exact(SYM_BYTES) {
             let v = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-            let s = Sym::from_packed(v(0), v(4), v(8), v(12), v(16), v(20))
+            let s = Sym::from_raw([v(0), v(4), v(8), v(12)], names.len())
                 .ok_or_else(|| bad("bad symbol"))?;
             syms.push(s);
         }
@@ -381,9 +372,10 @@ mod tests {
         assert_eq!(back.lookup(b"foo").len(), 1);
         assert_eq!(back.lookup(b"x").len(), 1);
         assert_eq!(back.lookup(b"gone").len(), 0);
-        let s = *back.syms.get(back.lookup(b"x")[0]).unwrap();
-        assert_eq!(back.name_str(s.container), b"S");
-        let f = back.file(s.file).unwrap();
+        let xi = back.lookup(b"x")[0];
+        let s = *back.syms.get(xi).unwrap();
+        assert_eq!(back.name_str(s.container()), b"S");
+        let f = back.file_of(xi).unwrap();
         assert!(f.deprioritized);
         assert_eq!((f.mtime, f.size), (7, 9));
         let a = back.file(back.file_id("/r/a.c").unwrap()).unwrap();

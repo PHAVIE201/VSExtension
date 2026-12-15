@@ -172,19 +172,19 @@ impl<'a> Resolver<'a> {
         };
         for idx in ix.lookup(name) {
             let Some(s) = ix.syms.get(idx) else { continue };
-            let Some(f) = ix.file(s.file) else { continue };
+            let Some(f) = ix.file_of(idx) else { continue };
             if skip_key == Some(f.key.as_str()) {
                 continue;
             }
             out.push(Cand {
                 file: Some(f),
-                line: s.line,
+                line: s.line(),
                 col: s.col(),
                 len,
                 kind: s.kind(),
                 def: s.def(),
-                container: ix.name_str(s.container),
-                ty: ix.name_str(s.ty),
+                container: ix.name_str(s.container()),
+                ty: ix.name_str(s.ty()),
                 tier: self.tier(f),
                 deprio: f.deprioritized,
             });
