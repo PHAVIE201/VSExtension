@@ -75,7 +75,22 @@ The index cache is one file in the extension's workspace storage, never in your 
 Generated repository (`scripts/gen_fake_repo.py`): 5,000 files, 487 MB, five 20–50 MB register
 headers, 7.5 M symbols. Server release build, 2 indexing threads, Linux VM with 4 vCPU.
 
-BENCH_TABLE
+| Metric | Target | v0.1.0 | v0.2.0 |
+|---|---|---|---|
+| First index | < 60 s | 47.4 s | 49.6 s |
+| Reload from cache | < 2 s | 1.0 s | 0.8 s |
+| Idle RAM after first index | ≤ v0.1.0 + 20 % | 282 MB | 282 MB |
+| Idle RAM after cache load | — | 260 MB | 259 MB |
+| Go to Definition p50 / p95 / max | p95 < 50 ms | 0.4 / 25.6 / 117 ms | 0.4 / 30.1 / 125 ms |
+| Hover p50 / p95 | — | — | 0.5 / 33.1 ms |
+| Call hierarchy (prepare + incoming + outgoing) p50 / p95 | — | — | 0.3 / 9.1 ms |
+| Idle CPU | 0 % | 0.0 % | 0.0 % |
+| VSIX (linux-x64) | < 10 MB | 1.9 MB | 2.0 MB |
+
+The generated code above contains no function calls. With `--calls 3` (about 1.1 M call sites)
+v0.2.0 uses 306 MB idle (v0.1.0: 280 MB, +9 %) and answers definitions with p95 30.4 ms.
+p95 values vary by about ±5 ms between runs; most slow requests are the first request on a
+newly opened file (parsing it).
 
 Real repositories are usually much smaller: a 6,000-file firmware repo uses about 35 MB.
 

@@ -86,7 +86,44 @@ same repository), so v0.2.0 is compared with the baseline measured here.
 12. Cache format version 3 (new symbol kinds); older caches are discarded and rebuilt once.
 
 ### Benchmarks
-See the README for the final table. Raw results of this work: _filled in below_.
+Same VM, same generated repositories, both binaries built from this repository
+(`scripts/bench.py`, 2 threads).
+
+Default repository (5,000 files, 487 MB, no function calls in the generated code):
+
+| Metric | v0.1.0 | v0.2.0 | Change |
+|---|---|---|---|
+| First index | 47.4 s (CPU 90.6 s) | 49.6 s (CPU 100.5 s) | +5 % (call-site walk) |
+| Peak RSS | 325 MB | 324 MB | 0 |
+| Idle RSS | 282 MB | 282 MB | 0 % (limit +20 % = 338 MB) |
+| Idle RSS after cache load | 260 MB | 259 MB | 0 % |
+| RSS after the query runs | 302 MB | 302 MB | 0 % |
+| Definition p50 / p95 / max | 0.40 / 25.6 / 117 ms | 0.40 / 30.1 / 125 ms | p95 within run-to-run noise (v0.1.0 measured 25.6 and 29.7 ms) |
+| Hover p50 / p95 / max (400 positions) | — | 0.48 / 33.1 / 117 ms | |
+| Call hierarchy prepare+incoming+outgoing p50 / p95 | — | 0.30 / 9.1 ms | |
+| Cache file / load | 190 MB / 1.0 s | 190 MB / 0.8 s | |
+| Idle CPU | 0.0 % | 0.0 % | |
+
+Call-heavy variant (`gen_fake_repo.py --calls 3`, ~1.1 M call sites kept):
+
+| Metric | v0.1.0 | v0.2.0 | Change |
+|---|---|---|---|
+| First index | 48.9 s | 46.3 s | noise |
+| Idle RSS | 280 MB | 306 MB | +9 % |
+| Idle RSS after cache load | 258 MB | 283 MB | +10 % |
+| Definition p95 | 24.3 ms | 30.4 ms | |
+| Cache file | 189 MB | 209 MB | +10 % |
+
+Latency investigation: the first v0.2.0 run showed p95 41.8 ms on the call-heavy repository. The
+slow requests were Go to Definition on names without any definition (a comment word `reset`, and
+`NULL_PTR`, which the generated repository uses everywhere but never defines): the fallback read
+files until its budget ran out. Fixes: no fallback inside comments/strings, budget 20 ms / 200
+files, and give up after 64 files without any top-level occurrence. Afterwards p95 is back to
+the v0.1.0 level (per-query comparison: 29.9 ms vs 27.4 ms on the same queries).
+
+Test suite: 99 tests (68 unit + 31 integration), all green; the safety test now also runs hover
+and call hierarchy on every position it probes and still finds the workspace byte-for-byte
+unchanged.
 
 ### Release
 _Filled in below._
