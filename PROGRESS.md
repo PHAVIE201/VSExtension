@@ -124,3 +124,11 @@ workflow dùng đúng các bước đã chạy xanh trong CI (VSIX win32-x64 ≈
 Benchmark chạy lại sau vòng 1–2: không suy giảm (README cập nhật số đo cuối).
 
 **Không còn vấn đề đáng kể → dừng review.**
+
+## Kết thúc
+- PR: https://github.com/PHAVIE201/VSExtension/pull/1 (`claude/clever-albattani-ybczdc` → `main`), CI xanh
+  trên ubuntu-latest + windows-latest.
+- Tag `v0.1.0`: **chưa tạo được** — git proxy của môi trường cloud trả 403 khi đẩy `refs/tags/*`
+  (chỉ cho phép nhánh làm việc). Hướng dẫn ghi trong PR: sau khi merge,
+  `git tag -a v0.1.0 -m "C Nav Lite 0.1.0" origin/main && git push origin v0.1.0` → `release.yml`
+  đính 2 VSIX vào GitHub Release.
