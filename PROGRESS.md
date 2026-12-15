@@ -126,7 +126,12 @@ and call hierarchy on every position it probes and still finds the workspace byt
 unchanged.
 
 ### Release
-_Filled in below._
+- PR: https://github.com/PHAVIE201/VSExtension/pull/3 (`feature/v0.2.0` → `main`). CI green on
+  ubuntu-latest and windows-latest (fmt, clippy, tests, cargo audit, cargo deny, npm audit, VSIX
+  packaging for linux-x64 and win32-x64).
+- Tag: after the merge, `release.yml` sees version 0.2.0 without a `v0.2.0` tag and creates the
+  tag and the GitHub Release with both VSIX. Manual alternative:
+  `git tag -a v0.2.0 -m "C Nav Lite 0.2.0" origin/main && git push origin v0.2.0`.
 
 ## v0.1.0 (history)
 
