@@ -28,7 +28,7 @@ let output: vscode.OutputChannel;
 let status: vscode.StatusBarItem;
 let restarts = 0;
 let starting: Promise<void> | undefined;
-let watcher: vscode.FileSystemWatcher | undefined;
+let watchers: vscode.FileSystemWatcher[] = [];
 
 interface StatusParams {
   state: "indexing" | "ready";
@@ -129,15 +129,20 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
   const exts = (cfg().get<string[]>("fileExtensions") ?? ["c", "h"])
     .map((e) => e.replace(/^[*.]+/, "").trim())
     .filter((e) => /^[A-Za-z0-9_+-]+$/.test(e));
-  watcher?.dispose();
-  watcher = vscode.workspace.createFileSystemWatcher(`**/*.{${exts.join(",")}}`);
+  disposeWatchers();
+  watchers = [
+    vscode.workspace.createFileSystemWatcher(`**/*.{${exts.join(",")}}`),
+    // Deletions only, of anything: a deleted *folder* does not match the
+    // pattern above, but its files must leave the index.
+    vscode.workspace.createFileSystemWatcher("**/*", true, true, false),
+  ];
 
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: "file", language: "c" },
       { scheme: "file", language: "cpp" },
     ],
-    synchronize: { fileEvents: watcher },
+    synchronize: { fileEvents: watchers },
     initializationOptions: initializationOptions(context),
     outputChannel: output,
     revealOutputChannelOn: RevealOutputChannelOn.Never,
@@ -164,7 +169,8 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
 
   const c = new LanguageClient("cNavLite", "C Nav Lite", serverOptions, clientOptions);
   client = c;
-  context.subscriptions.push(c.onNotification("cNavLite/status", onStatus));
+  // Disposed together with the client (stop() disposes the client).
+  c.onNotification("cNavLite/status", onStatus);
   setStatus("$(sync~spin) C Nav: starting", "C Nav Lite is starting");
   try {
     await c.start();
@@ -178,15 +184,21 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
 async function stop(): Promise<void> {
   const c = client;
   client = undefined;
-  watcher?.dispose();
-  watcher = undefined;
+  disposeWatchers();
   if (c) {
     try {
-      await c.stop(5000);
+      await c.dispose(5000);
     } catch (e) {
       output.appendLine(`[info] stop: ${e}`);
     }
   }
+}
+
+function disposeWatchers(): void {
+  for (const w of watchers) {
+    w.dispose();
+  }
+  watchers = [];
 }
 
 async function restart(context: vscode.ExtensionContext): Promise<void> {
@@ -208,7 +220,13 @@ async function request<T>(method: string): Promise<T | undefined> {
     vscode.window.showInformationMessage("C Nav Lite chưa chạy (mở một file C/C++ hoặc bật cNavLite.enable).");
     return undefined;
   }
-  return client.sendRequest<T>(method);
+  try {
+    return await client.sendRequest<T>(method);
+  } catch (e) {
+    output.appendLine(`[error] ${method}: ${e}`);
+    vscode.window.showWarningMessage("C Nav Lite: server chưa sẵn sàng, thử lại sau giây lát.");
+    return undefined;
+  }
 }
 
 function mb(bytes: number): string {
@@ -230,8 +248,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand("cNavLite.clearCache", async () => {
       if (client) {
-        const msg = await client.sendRequest<string>("cNavLite/clearCache");
-        vscode.window.showInformationMessage(`C Nav Lite: ${msg}`);
+        const msg = await request<string>("cNavLite/clearCache");
+        if (msg) {
+          vscode.window.showInformationMessage(`C Nav Lite: ${msg}`);
+        }
       } else if (context.storageUri) {
         // Server not running: remove our own cache file directly.
         const file = path.join(context.storageUri.fsPath, CACHE_FILE);

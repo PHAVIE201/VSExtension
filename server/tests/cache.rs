@@ -4,6 +4,8 @@ use common::*;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+const FILES: u64 = TESTDATA_FILES;
+
 fn stats(l: &mut Lsp) -> Value {
     l.request("cNavLite/stats", Value::Null)
 }
@@ -24,7 +26,7 @@ fn cache_written_reloaded_and_validated() {
     let f = Fixture::new();
     let mut l = Lsp::start(&f.root, Some(&f.storage), json!({}));
     l.wait_ready();
-    assert_eq!(stats(&mut l)["lastIndexFiles"], 21);
+    assert_eq!(stats(&mut l)["lastIndexFiles"], FILES);
     l.shutdown();
     assert_eq!(storage_files(&f), vec!["c-nav-lite.index"]);
 
@@ -34,7 +36,7 @@ fn cache_written_reloaded_and_validated() {
     let s = stats(&mut l);
     assert_eq!(s["lastIndexFiles"], 0, "{s}");
     assert!(s["cacheLoadMs"].is_u64());
-    assert_eq!(s["files"], 21);
+    assert_eq!(s["files"], FILES);
     l.open("app/main.c");
     let want = l.at(
         "can/can_driver.c",
@@ -54,7 +56,7 @@ fn cache_written_reloaded_and_validated() {
     l.wait_ready();
     let s = stats(&mut l);
     assert_eq!(s["lastIndexFiles"], 2, "{s}");
-    assert_eq!(s["files"], 21);
+    assert_eq!(s["files"], FILES);
     let ws = l.request("workspace/symbol", json!({"query": "APP_EXTRA"}));
     assert_eq!(ws.as_array().unwrap().len(), 1);
     let ws = l.request("workspace/symbol", json!({"query": "brand_new_symbol"}));
@@ -69,7 +71,7 @@ fn cache_written_reloaded_and_validated() {
     std::fs::write(&cache, &bytes).unwrap();
     let mut l = Lsp::start(&f.root, Some(&f.storage), json!({}));
     l.wait_ready();
-    assert_eq!(stats(&mut l)["lastIndexFiles"], 21);
+    assert_eq!(stats(&mut l)["lastIndexFiles"], FILES);
     l.shutdown();
     assert_eq!(storage_files(&f), vec!["c-nav-lite.index"]);
 
@@ -80,7 +82,7 @@ fn cache_written_reloaded_and_validated() {
         json!({"fileExtensions": ["c", "h", "hpp", "cpp"]}),
     );
     l.wait_ready();
-    assert_eq!(stats(&mut l)["lastIndexFiles"], 21);
+    assert_eq!(stats(&mut l)["lastIndexFiles"], FILES);
     l.shutdown();
 
     // Truncated file / leftover temp file.
@@ -88,7 +90,7 @@ fn cache_written_reloaded_and_validated() {
     std::fs::write(f.storage.join("c-nav-lite.index.tmp"), b"junk").unwrap();
     let mut l = Lsp::start(&f.root, Some(&f.storage), json!({}));
     l.wait_ready();
-    assert_eq!(stats(&mut l)["lastIndexFiles"], 21);
+    assert_eq!(stats(&mut l)["lastIndexFiles"], FILES);
     l.shutdown();
     assert_eq!(storage_files(&f), vec!["c-nav-lite.index"]);
 }
@@ -111,7 +113,7 @@ fn clear_cache_and_rebuild_commands() {
     let r = l.request("cNavLite/rebuildIndex", Value::Null);
     assert_eq!(r, "rebuilding");
     l.wait_ready();
-    assert_eq!(stats(&mut l)["files"], 21);
+    assert_eq!(stats(&mut l)["files"], FILES);
     l.shutdown();
     assert_eq!(storage_files(&f), vec!["c-nav-lite.index"]);
 }
@@ -188,7 +190,7 @@ fn incremental_updates_from_file_events() {
             .len(),
         0
     );
-    assert_eq!(stats(&mut l)["files"], 19);
+    assert_eq!(stats(&mut l)["files"], FILES - 2);
     // Events outside the workspace / excluded / wrong extension are ignored.
     let outside = tempfile::tempdir().unwrap();
     let o = outside.path().join("outside.c");
@@ -223,7 +225,7 @@ fn multi_root_workspace() {
     std::fs::write(broot.join("second.c"), "int second_root_symbol;\n").unwrap();
     let mut l = Lsp::start_roots(&[&a.root, &broot], Some(&a.storage), json!({}));
     l.wait_ready();
-    assert_eq!(stats(&mut l)["files"], 22);
+    assert_eq!(stats(&mut l)["files"], FILES + 1);
     assert_eq!(
         l.request("workspace/symbol", json!({"query": "second_root_symbol"}))
             .as_array()
@@ -237,6 +239,6 @@ fn multi_root_workspace() {
         json!({"event": {"added": [], "removed": [{"uri": path_to_uri(&broot), "name": "b"}]}}),
     );
     l.wait_ready();
-    assert_eq!(stats(&mut l)["files"], 21);
+    assert_eq!(stats(&mut l)["files"], FILES);
     l.shutdown();
 }

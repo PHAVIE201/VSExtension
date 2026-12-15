@@ -52,6 +52,8 @@ pub struct Shared {
     pub index: RwLock<Index>,
     /// Set to stop the current scan (rebuild / shutdown).
     pub abort: AtomicBool,
+    /// Set once on shutdown and never cleared: no new scan may start.
+    pub stopping: AtomicBool,
     pub cfg: Config,
     pub opts: ExtractOptions,
     pub filter: RwLock<FileFilter>,
@@ -67,6 +69,7 @@ impl Shared {
         Shared {
             index: RwLock::new(Index::new()),
             abort: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             filter: RwLock::new(FileFilter::new(&cfg, roots)),
             opts,
             cfg,
@@ -81,6 +84,20 @@ impl Shared {
     }
     pub fn write(&self) -> RwLockWriteGuard<'_, Index> {
         self.index.write().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Stop the current scan, and every later one.
+    pub fn request_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.abort.store(true, Ordering::SeqCst);
+    }
+    /// Clear `abort` before a new scan; false if the server is stopping.
+    fn begin_scan(&self) -> bool {
+        if self.stopping.load(Ordering::SeqCst) {
+            self.abort.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.abort.store(false, Ordering::SeqCst);
+        true
     }
     pub fn filter(&self) -> RwLockReadGuard<'_, FileFilter> {
         self.filter.read().unwrap_or_else(|p| p.into_inner())
@@ -208,7 +225,9 @@ impl Indexer {
                 self.deadline = Some(Instant::now() + DEBOUNCE);
             }
             Some(Cmd::Rebuild) => {
-                self.shared.abort.store(false, Ordering::SeqCst);
+                if !self.shared.begin_scan() {
+                    return true;
+                }
                 self.pending.clear();
                 self.deadline = None;
                 self.shared.write().clear();
@@ -314,7 +333,9 @@ impl Indexer {
     }
 
     fn full_scan(&mut self) {
-        self.shared.abort.store(false, Ordering::SeqCst);
+        if !self.shared.begin_scan() {
+            return;
+        }
         let t = Instant::now();
         self.shared.set_status(|s| {
             s.indexing = true;

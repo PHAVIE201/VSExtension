@@ -179,7 +179,7 @@ pub fn run(conn: Connection) -> Result<(), BoxErr> {
 
 impl Server {
     fn stop(&mut self) {
-        self.shared.abort.store(true, Ordering::SeqCst);
+        self.shared.request_stop();
         self.cancel_flag.store(true, Ordering::SeqCst);
         let _ = self.indexer_tx.send(Cmd::Shutdown);
         if let Some(h) = self.indexer.take() {

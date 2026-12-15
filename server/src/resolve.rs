@@ -113,6 +113,24 @@ pub fn native_suffix(inc: &str) -> String {
     s
 }
 
+/// Suffix used to match an include against path keys: native separators,
+/// without leading `./` and `../` components (`"../inc/a.h"` → `inc/a.h`).
+pub fn include_suffix(inc: &str) -> String {
+    let s = native_suffix(inc);
+    let mut rest = s.as_str();
+    loop {
+        if let Some(r) = rest.strip_prefix("..").and_then(|r| r.strip_prefix(SEP)) {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('.').and_then(|r| r.strip_prefix(SEP)) {
+            rest = r;
+        } else {
+            break;
+        }
+        rest = rest.trim_start_matches(SEP);
+    }
+    rest.to_string()
+}
+
 fn key_ends_with(key: &str, suffix: &str) -> bool {
     if suffix.is_empty() {
         return false;
@@ -130,7 +148,7 @@ impl<'a> Resolver<'a> {
         let include_suffixes = an
             .includes
             .iter()
-            .map(|r| native_suffix(&String::from_utf8_lossy(&an.buf[r.clone()])))
+            .map(|r| include_suffix(&String::from_utf8_lossy(&an.buf[r.clone()])))
             .filter(|s| !s.is_empty())
             .collect();
         Resolver {
@@ -660,7 +678,7 @@ pub fn rank(r: &Resolver, cands: Vec<Cand>, ctx: Ctx, mode: Mode) -> Vec<Locatio
 
 /// Files matching an `#include` path, best first.
 pub fn include_targets(ix: &Index, doc: &Doc, inc: &str) -> Vec<Location> {
-    let suffix = native_suffix(inc.trim());
+    let suffix = include_suffix(inc.trim());
     if suffix.is_empty() {
         return Vec::new();
     }
@@ -719,6 +737,13 @@ mod tests {
         assert!(key_ends_with(&k("/r/x.h"), &native_suffix("x.h")));
         assert!(!key_ends_with(&k("/r/ax.h"), &native_suffix("x.h")));
         assert_eq!(normalize_key(&k("/r/a/../b/./c.h")), k("/r/b/c.h"));
+        assert_eq!(
+            include_suffix("../../common/types.h"),
+            native_suffix("common/types.h")
+        );
+        assert_eq!(include_suffix("./../x.h"), native_suffix("x.h"));
+        assert_eq!(include_suffix(".hidden/x.h"), native_suffix(".hidden/x.h"));
+        assert_eq!(include_suffix(".."), native_suffix(".."));
     }
 
     #[test]

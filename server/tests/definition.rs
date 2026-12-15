@@ -212,6 +212,20 @@ fn includes_and_same_name_files() {
     );
     let vals = l.def("other/use_config.c", "return |APP_CONFIG_VALUE;", 0);
     assert_eq!(vals.len(), 3, "{vals:?}");
+    // `../` and `./` in include paths.
+    l.open("app/rel/rel_include.c");
+    assert_eq!(
+        l.def(
+            "app/rel/rel_include.c",
+            "#include \"../../common/ty|pes.h\"",
+            0
+        ),
+        vec![("common/types.h".to_string(), 0, 0)]
+    );
+    assert_eq!(
+        l.def("app/rel/rel_include.c", "#include \"./../con|fig.h\"", 0),
+        vec![("app/config.h".to_string(), 0, 0)]
+    );
     l.shutdown();
 }
 

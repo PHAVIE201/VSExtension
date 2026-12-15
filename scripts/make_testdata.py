@@ -271,6 +271,12 @@ public:
 }
 """
 
+FILES["app/rel/rel_include.c"] = """\
+#include "../../common/types.h"
+#include "./../config.h"
+uint32 rel_user(void) { return 0u; }
+"""
+
 FILES["cpp/widget.cpp"] = """\
 #include "widget.hpp"
 void ui::Widget::draw() { width = area(); }

@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use serde_json::{json, Value};
 
+/// Number of files in `testdata/` (see scripts/make_testdata.py).
+pub const TESTDATA_FILES: u64 = 22;
+
 pub fn testdata() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")

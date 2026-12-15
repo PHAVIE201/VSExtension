@@ -147,7 +147,7 @@ fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
             if contains {
                 break;
             }
-            let done = stack.pop().unwrap_or_else(|| unreachable!());
+            let Some(done) = stack.pop() else { break };
             match stack.last_mut() {
                 Some(p) => p.children.push(done),
                 None => roots.push(done),

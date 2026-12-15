@@ -6,10 +6,17 @@
 //! opened as UTF-8 (each invalid byte sequence becomes one U+FFFD).
 //! Line terminators are `\n`, `\r\n` and a lone `\r`, as in the LSP spec.
 
-/// Byte offsets of line starts.
+/// Lines longer than this get column checkpoints.
+const CHECKPOINT: usize = 4096;
+
+/// Byte offsets of line starts, plus UTF-16 column checkpoints every ~4 KB
+/// inside very long lines (generated/minified code), so that computing a
+/// column never rescans a whole multi-megabyte line.
 #[derive(Debug, Clone)]
 pub struct LineIndex {
     starts: Vec<u32>,
+    /// `(byte offset, UTF-16 column at that offset)`, sorted by offset.
+    checkpoints: Vec<(u32, u32)>,
 }
 
 impl LineIndex {
@@ -34,7 +41,33 @@ impl LineIndex {
                 }
             }
         }
-        LineIndex { starts }
+        let mut checkpoints = Vec::new();
+        let mut line_start = 0usize;
+        for k in 1..=starts.len() {
+            let end = starts.get(k).map_or(n, |&s| s as usize);
+            if end - line_start > CHECKPOINT {
+                let mut from = line_start;
+                let mut col = 0usize;
+                let mut at = line_start + CHECKPOINT;
+                while at < end {
+                    // Split only before an ASCII byte: no UTF-8 sequence
+                    // (valid or not) spans it, so lengths add up exactly.
+                    match text[at..end].iter().position(|b| b.is_ascii()) {
+                        Some(p) => at += p,
+                        None => break,
+                    }
+                    col += utf16_len(&text[from..at]);
+                    checkpoints.push((clamp_u32(at), clamp_u32(col)));
+                    from = at;
+                    at += CHECKPOINT;
+                }
+            }
+            line_start = end;
+        }
+        LineIndex {
+            starts,
+            checkpoints,
+        }
     }
 
     pub fn line_count(&self) -> usize {
@@ -74,8 +107,20 @@ impl LineIndex {
     pub fn position(&self, text: &[u8], offset: usize) -> (u32, u32) {
         let offset = offset.min(text.len());
         let line = self.line_of(offset);
-        let start = self.line_start(line).min(offset);
-        (clamp_u32(line), clamp_u32(utf16_len(&text[start..offset])))
+        let mut start = self.line_start(line).min(offset);
+        let mut base = 0u32;
+        if !self.checkpoints.is_empty() {
+            let off = clamp_u32(offset);
+            let i = self.checkpoints.partition_point(|c| c.0 <= off);
+            if let Some(&(at, col)) = i.checked_sub(1).and_then(|i| self.checkpoints.get(i)) {
+                if at as usize >= start {
+                    start = at as usize;
+                    base = col;
+                }
+            }
+        }
+        let col = base as usize + utf16_len(&text[start..offset]);
+        (clamp_u32(line), clamp_u32(col))
     }
 
     /// Byte offset for an LSP (line, UTF-16 column) position. Clamped to the
@@ -214,6 +259,33 @@ mod tests {
         let expected = String::from_utf8_lossy(&t[..x]).encode_utf16().count() as u32;
         assert_eq!(li.position(&t, x), (0, expected));
         assert_eq!(li.offset(&t, 0, expected), x);
+    }
+
+    #[test]
+    fn long_lines_use_checkpoints() {
+        // One huge line mixing ASCII, valid multi-byte and invalid bytes,
+        // then a short line.
+        let mut t = Vec::new();
+        for i in 0..20_000u32 {
+            match i % 7 {
+                0 => t.extend_from_slice("é".as_bytes()),
+                1 => t.extend_from_slice("😀".as_bytes()),
+                2 => t.push(0x88),
+                3 => t.extend_from_slice(&[0x82, 0xA0]),
+                _ => t.extend_from_slice(b"ab"),
+            }
+        }
+        t.extend_from_slice(b"\nx = 1;\n");
+        let li = LineIndex::new(&t);
+        assert!(!li.checkpoints.is_empty());
+        let naive = |o: usize| {
+            let l = li.line_of(o);
+            let s = li.line_start(l);
+            (l as u32, utf16_len(&t[s..o]) as u32)
+        };
+        for o in (0..t.len()).step_by(97).chain([t.len() - 1, t.len()]) {
+            assert_eq!(li.position(&t, o), naive(o), "offset {o}");
+        }
     }
 
     #[test]

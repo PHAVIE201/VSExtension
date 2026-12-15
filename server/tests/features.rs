@@ -167,7 +167,7 @@ fn references_are_token_matches_with_limits() {
 fn stats_and_unknown_requests() {
     let (_f, mut l) = server(json!({}));
     let s = l.request("cNavLite/stats", Value::Null);
-    assert_eq!(s["files"], 21);
+    assert_eq!(s["files"], TESTDATA_FILES);
     assert!(s["symbols"].as_u64().unwrap() > 50);
     assert!(s["indexBytes"].as_u64().unwrap() > 0);
     let e = l.request("textDocument/hover", json!({}));
