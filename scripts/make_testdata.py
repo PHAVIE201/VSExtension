@@ -282,6 +282,189 @@ FILES["cpp/widget.cpp"] = """\
 void ui::Widget::draw() { width = area(); }
 """
 
+# --- v0.2.0: Unity-style test framework (self-written minimal macros) ---
+FILES["unity/unity_fixture.h"] = """\
+#ifndef UNITY_FIXTURE_H
+#define UNITY_FIXTURE_H
+/* Minimal self-written stand-in for a Unity-style test fixture header. */
+#define TEST_GROUP(group) static const char *TEST_GROUP_##group = #group
+#define TEST_SETUP(group) void TEST_##group##_SETUP(void)
+#define TEST_TEAR_DOWN(group) void TEST_##group##_TEAR_DOWN(void)
+#define TEST(group, name) void TEST_##group##_##name##_(void)
+#define IGNORE_TEST(group, name) void IGNORE_TEST_##group##_##name##_(void)
+#define TEST_GROUP_RUNNER(group) void TEST_##group##_GROUP_RUNNER(void)
+#define RUN_TEST_CASE(group, name) TEST_##group##_##name##_run()
+#define RUN_TEST_GROUP(group) TEST_##group##_GROUP_RUNNER()
+#define TEST_ASSERT_EQUAL(e, a) ((void)((e) == (a)))
+int UnityMain(int argc, const char *argv[], void (*runAllTests)(void));
+#endif
+"""
+
+FILES["unity/test_can.c"] = """\
+#include "unity_fixture.h"
+#include "can_driver.h"
+
+/* Group under test: the CAN driver. */
+TEST_GROUP(CanDriver);
+
+static uint8 setup_count;
+
+TEST_SETUP(CanDriver)
+{
+    setup_count++;
+}
+
+TEST_TEAR_DOWN(CanDriver)
+{
+    setup_count = 0u;
+}
+
+/** Init puts the channel in reset mode. */
+TEST(CanDriver, InitSetsResetMode)
+{
+    TEST_ASSERT_EQUAL(E_OK, Can_Init(0u));
+}
+
+IGNORE_TEST(CanDriver, WriteNotReadyYet)
+{
+    (void)Can_Write(0u, NULL_PTR);
+}
+
+DECLARE_SIGNAL_HANDLER(OnBusOff);
+"""
+
+FILES["unity/test_can_runner.c"] = """\
+#include "unity_fixture.h"
+
+TEST_GROUP_RUNNER(CanDriver)
+{
+    RUN_TEST_CASE(CanDriver, InitSetsResetMode);
+    RUN_TEST_CASE(CanDriver, WriteNotReadyYet);
+}
+"""
+
+FILES["unity/all_tests.c"] = """\
+#include "unity_fixture.h"
+
+static void RunAllTests(void)
+{
+    RUN_TEST_GROUP(CanDriver);
+    OnBusOff();
+}
+
+int main(int argc, const char *argv[])
+{
+    return UnityMain(argc, argv, RunAllTests);
+}
+"""
+
+# --- v0.2.0: hover previews ---
+FILES["hover/hover_demo.h"] = """\
+#ifndef HOVER_DEMO_H
+#define HOVER_DEMO_H
+#include "types.h"
+
+/**
+ * Compute the checksum of a buffer.
+ * Returns 0 for an empty buffer.
+ */
+uint16 Hv_Checksum(const uint8 *buf,
+                   uint16 len);
+
+/* Clamp a value to [lo, hi]. */
+#define HV_CLAMP(v, lo, hi) \\
+    (((v) < (lo)) ? (lo) : \\
+     (((v) > (hi)) ? (hi) : (v)))
+
+typedef enum
+{
+    HV_IDLE,            /* first */
+    HV_RUN = 4,
+    HV_STOP,
+    HV_ERROR = 0x10u
+} Hv_StateType;
+
+struct st_hv
+{
+    union
+    {
+        uint32 UINT32;
+        struct
+        {
+            uint32 MODE:3;  /* operating mode */
+            uint32 :5;
+            uint32 DIV:8;
+        } BIT;
+    } CTL;
+};
+#define HV0 (*(volatile struct st_hv *)0xFFF00000u)
+#endif
+"""
+
+FILES["hover/hover_demo.c"] = """\
+#include "hover_demo.h"
+
+/**
+ * Compute the checksum of a buffer.
+ * Returns 0 for an empty buffer.
+ */
+uint16 Hv_Checksum(const uint8 *buf, uint16 len)
+{
+    uint16 sum = 0u;
+    uint16 i;
+    for (i = 0u; i < len; i++)
+    {
+        sum = (uint16)(sum + buf[i]);
+    }
+    return sum;
+}
+
+uint16 Hv_Use(void)
+{
+    Hv_StateType st = HV_STOP;
+    HV0.CTL.BIT.DIV = 3u;
+    st = HV_IDLE;
+    return HV_CLAMP(Hv_Checksum(NULL_PTR, 0u), 0u, (uint16)st);
+}
+"""
+
+# --- v0.2.0: call hierarchy ---
+FILES["calls/calls.c"] = """\
+#include "types.h"
+typedef void (*Cb_t)(uint8 v);
+static Cb_t cb_table[2];
+struct ops { void (*run)(void); };
+
+static uint32 fact(uint32 n)
+{
+    return (n <= 1u) ? 1u : n * fact(n - 1u);
+}
+
+static void leaf(void) { }
+
+static void mid(void)
+{
+    leaf();
+    leaf();
+}
+
+void Calls_Top(struct ops *o, Cb_t fp)
+{
+    mid();
+    (void)fact(5u);
+    fp(1u);
+    cb_table[0](2u);
+    o->run();
+    (*fp)(3u);
+    UNDEFINED_MACRO_CALL(4u);
+}
+
+void Calls_Other(void)
+{
+    mid();
+}
+"""
+
 BINARY = {}
 sjis = "日本語のコメント".encode("shift_jis")
 BINARY["encoding/sjis.c"] = (

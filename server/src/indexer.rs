@@ -65,6 +65,12 @@ impl Shared {
         let opts = ExtractOptions {
             keywords: KeywordSet::new(&cfg.extra_keywords, true),
             cpp_parser: cfg.cpp_parser,
+            def_macros: cfg
+                .definition_macros
+                .iter()
+                .map(|m| m.as_bytes().into())
+                .collect(),
+            macro_heuristic: cfg.macro_heuristic,
         };
         Shared {
             index: RwLock::new(Index::new()),
@@ -157,10 +163,21 @@ impl Indexer {
     }
 
     fn notify(&self, state: &str, done: usize, total: usize) {
-        let files = self.shared.read().file_count();
+        let (files, symbols) = {
+            let ix = self.shared.read();
+            (ix.file_count(), ix.symbol_count())
+        };
+        let last_index_ms = self.shared.status().last_index_ms as u64;
         let n = Notification::new(
             "cNavLite/status".into(),
-            serde_json::json!({ "state": state, "done": done, "total": total, "files": files }),
+            serde_json::json!({
+                "state": state,
+                "done": done,
+                "total": total,
+                "files": files,
+                "symbols": symbols,
+                "lastIndexMs": last_index_ms,
+            }),
         );
         let _ = self.out.send(Message::Notification(n));
     }

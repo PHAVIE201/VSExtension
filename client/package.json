@@ -1,10 +1,15 @@
 {
   "name": "c-nav-lite",
-  "displayName": "C Nav Lite — Go to Definition cho C/C++ nhúng",
-  "description": "Nhẹ, nhanh, chỉ đọc repo: Go to Definition kiểu Tag Parser cho repo C/C++ nhúng rất lớn, không cần build hay compile_commands.json. Lightweight tag-parser Go to Definition for huge embedded C/C++ code bases.",
-  "version": "0.1.0",
+  "displayName": "C Nav Lite",
+  "description": "Fast, lightweight Go to Definition for large embedded C/C++ codebases.",
+  "version": "0.2.0",
   "publisher": "phavie201",
   "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#17324D",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/PHAVIE201/VSExtension.git"
@@ -20,12 +25,11 @@
   ],
   "keywords": [
     "c",
-    "c++",
+    "cpp",
     "embedded",
     "go to definition",
-    "tag parser",
-    "renesas",
-    "autosar"
+    "navigation",
+    "tags"
   ],
   "extensionKind": [
     "workspace"
@@ -49,6 +53,11 @@
         "category": "C Nav"
       },
       {
+        "command": "cNavLite.showStats",
+        "title": "Show Stats",
+        "category": "C Nav"
+      },
+      {
         "command": "cNavLite.showLog",
         "title": "Show Log",
         "category": "C Nav"
@@ -56,11 +65,6 @@
       {
         "command": "cNavLite.clearCache",
         "title": "Clear Cache",
-        "category": "C Nav"
-      },
-      {
-        "command": "cNavLite.showStats",
-        "title": "Show Index Stats",
         "category": "C Nav"
       }
     ],
@@ -70,7 +74,7 @@
         "cNavLite.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Bật/tắt C Nav Lite (Enable C Nav Lite)."
+          "description": "Enable C Nav Lite."
         },
         "cNavLite.exclude": {
           "type": "array",
@@ -78,7 +82,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Glob (tương đối với thư mục workspace) cần bỏ qua, cộng thêm vào danh sách mặc định (.git, .svn, .vs, .vscode, .cache, node_modules, build, out, Debug, Release) và .gitignore. Ví dụ: \"generated/**\"."
+          "description": "Extra glob patterns to skip (added to .gitignore and the built-in list)."
         },
         "cNavLite.fileExtensions": {
           "type": "array",
@@ -94,43 +98,43 @@
             "hh",
             "inc"
           ],
-          "description": "Đuôi file được index (File extensions to index)."
+          "description": "File extensions to index."
         },
         "cNavLite.maxFileSizeMB": {
           "type": "number",
           "default": 64,
           "minimum": 1,
           "maximum": 2048,
-          "description": "Bỏ qua file lớn hơn giá trị này (MB). Skip files larger than this."
+          "description": "Skip files larger than this (MB)."
         },
         "cNavLite.threads": {
           "type": "integer",
           "default": 2,
           "minimum": 1,
           "maximum": 64,
-          "description": "Số thread dùng để index (tối đa = số core). Indexing threads."
+          "description": "Indexing threads."
         },
         "cNavLite.lowPriority": {
           "type": "boolean",
           "default": true,
-          "description": "Chạy server với độ ưu tiên tiến trình thấp (below normal)."
+          "description": "Run the server at below-normal process priority."
         },
         "cNavLite.references.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Bật Find All References (tìm theo tên, có giới hạn)."
+          "description": "Enable Find All References."
         },
         "cNavLite.references.maxResults": {
           "type": "integer",
           "default": 500,
           "minimum": 1,
-          "description": "Số kết quả references tối đa."
+          "description": "Maximum number of references."
         },
         "cNavLite.workspaceSymbol.maxResults": {
           "type": "integer",
           "default": 200,
           "minimum": 1,
-          "description": "Số kết quả tối đa cho Go to Symbol in Workspace."
+          "description": "Maximum number of workspace symbols."
         },
         "cNavLite.deprioritizeFolders": {
           "type": "array",
@@ -145,7 +149,7 @@
             "example",
             "examples"
           ],
-          "description": "Kết quả trong các thư mục có tên này được xếp sau (Results in these folders rank lower)."
+          "description": "Results in folders with these names rank lower."
         },
         "cNavLite.logLevel": {
           "type": "string",
@@ -155,12 +159,12 @@
             "debug"
           ],
           "default": "error",
-          "description": "Mức log trong Output \"C Nav Lite\"."
+          "description": "Log level of the C Nav Lite output channel."
         },
         "cNavLite.cppParser": {
           "type": "boolean",
           "default": true,
-          "description": "Dùng grammar C++ cho .cpp/.hpp/.cc/.hh (tắt để dùng grammar C cho mọi file)."
+          "description": "Use the C++ grammar for .cpp/.hpp/.cc/.hh files."
         },
         "cNavLite.extraKeywords": {
           "type": "array",
@@ -168,7 +172,44 @@
             "type": "string"
           },
           "default": [],
-          "description": "Từ khoá riêng của compiler cần coi như khoảng trắng khi parse (vd \"__my_attr\"). Thêm \"()\" ở cuối để bỏ cả đối số: \"__section()\"."
+          "description": "Compiler keywords to ignore when parsing; add () to also drop arguments."
+        },
+        "cNavLite.definitionMacros": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "TEST",
+            "IGNORE_TEST",
+            "TEST_GROUP",
+            "TEST_SETUP",
+            "TEST_TEAR_DOWN",
+            "TEST_GROUP_RUNNER",
+            "TEST_F",
+            "TEST_P"
+          ],
+          "description": "Macros whose top-level invocations define their identifier arguments."
+        },
+        "cNavLite.macroHeuristic": {
+          "type": "boolean",
+          "default": true,
+          "description": "Treat any top-level IDENT(a, b) { ... } as a definition of its arguments."
+        },
+        "cNavLite.definitionFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "When no definition is found, list top-level occurrences of the name."
+        },
+        "cNavLite.hover.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a definition preview on hover."
+        },
+        "cNavLite.callHierarchy.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Call Hierarchy (name-based)."
         }
       }
     }

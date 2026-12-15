@@ -156,7 +156,8 @@ pub fn utf16_len(bytes: &[u8]) -> usize {
 }
 
 /// Byte length of the prefix of `line` that spans `col` UTF-16 units.
-fn utf16_col_to_byte(line: &[u8], col: usize) -> usize {
+/// Byte offset in `line` of a UTF-16 column (lossy UTF-8 view).
+pub fn utf16_col_to_byte(line: &[u8], col: usize) -> usize {
     if line.is_ascii() {
         return col.min(line.len());
     }

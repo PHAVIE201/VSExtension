@@ -1,5 +1,5 @@
-// Copies README/CHANGELOG/LICENSE from the repository root into the
-// extension folder before packaging, and checks that a server binary is
+// Copies README/CHANGELOG/LICENSE and the icon (assets/icon-256.png) from
+// the repository root into the extension folder before packaging, and checks that a server binary is
 // present for the VSIX. Runs only on the developer / CI machine.
 import { copyFileSync, existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -11,6 +11,7 @@ const root = join(client, "..");
 for (const f of ["README.md", "CHANGELOG.md", "LICENSE"]) {
   copyFileSync(join(root, f), join(client, f));
 }
+copyFileSync(join(root, "assets", "icon-256.png"), join(client, "icon.png"));
 const bin = join(client, "bin");
 const bins = existsSync(bin) ? readdirSync(bin).filter((f) => f.startsWith("c-nav-lite-server")) : [];
 if (bins.length === 0) {

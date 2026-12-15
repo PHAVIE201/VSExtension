@@ -13,25 +13,30 @@ use lsp_types::notification::{
     DidOpenTextDocument, DidSaveTextDocument, Notification as _,
 };
 use lsp_types::request::{
-    DocumentSymbolRequest, GotoDeclaration, GotoDefinition, References, Request as _,
+    CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
+    DocumentSymbolRequest, GotoDeclaration, GotoDefinition, HoverRequest, References, Request as _,
     WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    DeclarationCapability, DocumentSymbolResponse, GotoDefinitionResponse, InitializeParams, OneOf,
-    ReferenceParams, SaveOptions, ServerCapabilities, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
-    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities, WorkspaceSymbolParams,
-    WorkspaceSymbolResponse,
+    CallHierarchyServerCapability, DeclarationCapability, DocumentSymbolResponse,
+    GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, InitializeParams,
+    MarkupContent, MarkupKind, OneOf, ReferenceParams, SaveOptions, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use serde_json::Value;
 
+use crate::calls;
 use crate::config::Config;
 use crate::docs::Docs;
 use crate::extract::Parsers;
-use crate::features::{self, RefJob};
+use crate::features::{self, FallbackJob, RefJob};
+use crate::hover;
 use crate::indexer::{Cmd, Indexer, Shared};
 use crate::resolve::{self, Mode};
 use crate::scan::Root;
+use crate::symbols::SymKind;
 use crate::uri::{path_key, uri_to_path};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -84,6 +89,13 @@ pub struct Server {
     worker: Worker,
     cancelled: Arc<Mutex<Vec<RequestId>>>,
     cancel_flag: Arc<AtomicBool>,
+    hover_cache: Arc<Mutex<hover::Cache>>,
+}
+
+/// Where the text shown in a hover comes from.
+enum HoverSource {
+    Text(Arc<String>),
+    File(PathBuf),
 }
 
 pub fn capabilities(cfg: &Config) -> ServerCapabilities {
@@ -108,6 +120,14 @@ pub fn capabilities(cfg: &Config) -> ServerCapabilities {
         } else {
             None
         },
+        hover_provider: cfg
+            .hover
+            .enable
+            .then_some(HoverProviderCapability::Simple(true)),
+        call_hierarchy_provider: cfg
+            .call_hierarchy
+            .enable
+            .then_some(CallHierarchyServerCapability::Simple(true)),
         workspace: Some(WorkspaceServerCapabilities {
             workspace_folders: Some(WorkspaceFoldersServerCapabilities {
                 supported: Some(true),
@@ -171,6 +191,7 @@ pub fn run(conn: Connection) -> Result<(), BoxErr> {
         worker: Worker::new(),
         cancelled: Arc::new(Mutex::new(Vec::new())),
         cancel_flag: Arc::new(AtomicBool::new(false)),
+        hover_cache: Arc::new(Mutex::new(hover::Cache::default())),
     };
     let r = server.main_loop(&conn);
     server.stop();
@@ -262,6 +283,11 @@ impl Server {
                 let res = self.goto(&uri, pos, mode);
                 crate::log_debug!("{method}: {} result(s) in {:?}", res.len(), t.elapsed());
                 if res.is_empty() {
+                    if mode == Mode::Definition && self.shared.cfg.definition_fallback {
+                        if let Some(job) = self.fallback_job(&uri, pos) {
+                            return self.run_fallback(id, job);
+                        }
+                    }
                     self.respond(id, Value::Null);
                 } else {
                     self.respond(id, GotoDefinitionResponse::Array(res));
@@ -363,6 +389,81 @@ impl Server {
                     self.respond_err(id, ErrorCode::InternalError, "worker unavailable");
                 }
             }
+            HoverRequest::METHOD => {
+                if !self.shared.cfg.hover.enable {
+                    return self.respond(id, Value::Null);
+                }
+                let p: lsp_types::HoverParams = match serde_json::from_value(params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return self.respond_err(id, ErrorCode::InvalidParams, &e.to_string())
+                    }
+                };
+                let uri = p
+                    .text_document_position_params
+                    .text_document
+                    .uri
+                    .as_str()
+                    .to_string();
+                self.hover(id, &uri, p.text_document_position_params.position);
+            }
+            CallHierarchyPrepare::METHOD => {
+                if !self.shared.cfg.call_hierarchy.enable {
+                    return self.respond(id, Value::Null);
+                }
+                let p: lsp_types::CallHierarchyPrepareParams = match serde_json::from_value(params)
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return self.respond_err(id, ErrorCode::InvalidParams, &e.to_string())
+                    }
+                };
+                let uri = p
+                    .text_document_position_params
+                    .text_document
+                    .uri
+                    .as_str()
+                    .to_string();
+                let items =
+                    self.prepare_call_hierarchy(&uri, p.text_document_position_params.position);
+                if items.is_empty() {
+                    self.respond(id, Value::Null);
+                } else {
+                    self.respond(id, items);
+                }
+            }
+            CallHierarchyIncomingCalls::METHOD => {
+                let p: lsp_types::CallHierarchyIncomingCallsParams =
+                    match serde_json::from_value(params) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return self.respond_err(id, ErrorCode::InvalidParams, &e.to_string())
+                        }
+                    };
+                let name = calls::item_name(&p.item);
+                let live = self.docs.live_docs();
+                let ix = self.shared.read();
+                let r = calls::incoming(&ix, &live, &name);
+                drop(ix);
+                self.respond(id, r);
+            }
+            CallHierarchyOutgoingCalls::METHOD => {
+                let p: lsp_types::CallHierarchyOutgoingCallsParams =
+                    match serde_json::from_value(params) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return self.respond_err(id, ErrorCode::InvalidParams, &e.to_string())
+                        }
+                    };
+                let name = calls::item_name(&p.item);
+                let uri = p.item.uri.as_str().to_string();
+                let key = uri_to_path(&uri).map(|p| path_key(&p));
+                let live = self.docs.live_docs();
+                let ix = self.shared.read();
+                let r = calls::outgoing(&ix, &live, &uri, key.as_deref(), &name);
+                drop(ix);
+                self.respond(id, r);
+            }
             "cNavLite/rebuildIndex" => {
                 self.shared.abort.store(true, Ordering::SeqCst);
                 let _ = self.indexer_tx.send(Cmd::Rebuild);
@@ -381,6 +482,7 @@ impl Server {
                     serde_json::json!({
                         "files": st.files,
                         "symbols": st.symbols,
+                        "calls": st.calls,
                         "names": st.names,
                         "deadSymbols": st.dead_symbols,
                         "indexBytes": st.heap_bytes,
@@ -430,6 +532,343 @@ impl Server {
             &mut self.parsers,
             &self.shared.opts,
         )
+    }
+
+    fn root_paths(&self) -> Vec<PathBuf> {
+        self.shared
+            .filter()
+            .roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    /// `dir/file.c:12`, relative to the workspace folder holding the file.
+    fn location_label(&self, path: &Path, line: u32) -> String {
+        let filter = self.shared.filter();
+        let rel = filter
+            .roots
+            .iter()
+            .find_map(|r| path.strip_prefix(&r.path).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        format!("{rel}:{}", line + 1)
+    }
+
+    fn fallback_job(&mut self, uri: &str, pos: lsp_types::Position) -> Option<FallbackJob> {
+        let doc = self.docs.get(uri)?;
+        let text = doc.text.clone();
+        let offset = doc.offset(pos);
+        let word = crate::text::word_at(text.as_bytes(), offset)?;
+        let name = text.as_bytes()[word.clone()].to_vec();
+        if features::is_keyword(&name)
+            || !features::is_code_identifier(
+                text.as_bytes(),
+                word.start,
+                &self.shared.opts.keywords,
+            )
+        {
+            return None;
+        }
+        let open = self
+            .docs
+            .docs
+            .values()
+            .filter(|d| d.uri != uri)
+            .filter_map(|d| d.key.clone().map(|k| (k, d.uri.clone(), d.text.clone())))
+            .collect();
+        Some(FallbackJob {
+            name,
+            current: Some((doc.uri.clone(), text)),
+            current_key: doc.key.clone(),
+            current_dir: doc.path.as_deref().and_then(Path::parent).map(path_key),
+            open,
+            roots: self.root_paths(),
+            def_macros: self.shared.opts.def_macros.clone(),
+        })
+    }
+
+    fn run_fallback(&self, id: RequestId, job: FallbackJob) {
+        let shared = self.shared.clone();
+        let tx = self.conn_tx.clone();
+        let cancelled = self.cancelled.clone();
+        let flag = self.cancel_flag.clone();
+        let rid = id.clone();
+        let ok = self.worker.run(Box::new(move || {
+            if take_cancelled(&cancelled, &rid) {
+                let _ = tx.send(cancelled_response(rid));
+                return;
+            }
+            let r = features::fallback_definitions(
+                job,
+                &shared.index,
+                &shared.opts.keywords,
+                shared.cfg.max_file_size(),
+                &flag,
+            );
+            let v = if r.is_empty() {
+                Value::Null
+            } else {
+                serde_json::to_value(GotoDefinitionResponse::Array(r)).unwrap_or(Value::Null)
+            };
+            let _ = tx.send(Message::Response(Response::new_ok(rid, v)));
+        }));
+        if !ok {
+            self.respond(id, Value::Null);
+        }
+    }
+
+    fn hover(&mut self, id: RequestId, uri: &str, pos: lsp_types::Position) {
+        let Some(an) = self
+            .docs
+            .analysis(uri, &mut self.parsers, &self.shared.opts)
+        else {
+            return self.respond(id, Value::Null);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return self.respond(id, Value::Null);
+        };
+        let lang = if doc.lang == crate::extract::Lang::Cpp {
+            "cpp"
+        } else {
+            "c"
+        };
+        let ix = self.shared.read();
+        let outcome = resolve::analyze(
+            &ix,
+            doc,
+            &an,
+            pos,
+            Mode::Definition,
+            &mut self.parsers,
+            &self.shared.opts,
+        );
+        let lsp_range = |a: usize, b: usize| {
+            let (sl, sc) = an.li.position(&an.buf, a);
+            let (el, ec) = an.li.position(&an.buf, b);
+            lsp_types::Range::new(
+                lsp_types::Position::new(sl, sc),
+                lsp_types::Position::new(el, ec),
+            )
+        };
+        let (cand, word, more) = match outcome {
+            resolve::Outcome::Local { name, decl } => {
+                // Local variable / parameter / label: its declaration text.
+                let bytes = doc.text.as_bytes();
+                let d = &bytes[decl.start.min(bytes.len())..decl.end.min(bytes.len())];
+                let mut lines: Vec<&str> = Vec::new();
+                let text = crate::text::lossy(d);
+                for l in text.lines().take(hover::MAX_CODE_LINES) {
+                    lines.push(l);
+                }
+                let s = hover::Snippet {
+                    code: lines.join("\n").trim().to_string(),
+                    note: Some("local".into()),
+                };
+                let (line, _) = an.li.position(&an.buf, name);
+                let label = match &doc.path {
+                    Some(p) => self.location_label(p, line),
+                    None => format!("line {}", line + 1),
+                };
+                let w = crate::text::word_at(&an.buf, name).unwrap_or(name..name);
+                let range = Some(lsp_range(w.start, w.end));
+                drop(ix);
+                return self.respond(
+                    id,
+                    Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: hover::render(&s, lang, &label, 0),
+                        }),
+                        range,
+                    },
+                );
+            }
+            resolve::Outcome::Cands { cands, word, .. } if !cands.is_empty() => {
+                let more = cands.len() - 1;
+                let c = &cands[0];
+                let t = hover::Target {
+                    kind: c.kind,
+                    def: c.def,
+                    line: c.line,
+                    col: c.col,
+                    name: an.buf[word.clone()].to_vec(),
+                    container: c.container.to_vec(),
+                };
+                let src = match c.file {
+                    None => (
+                        HoverSource::Text(doc.text.clone()),
+                        doc.uri.clone(),
+                        doc.version as u64,
+                        doc.path.clone(),
+                    ),
+                    Some(f) => match self.docs.by_key(&f.key) {
+                        Some(d) => (
+                            HoverSource::Text(d.text.clone()),
+                            d.uri.clone(),
+                            d.version as u64,
+                            d.path.clone(),
+                        ),
+                        None => (
+                            HoverSource::File(PathBuf::from(&f.path)),
+                            f.key.clone(),
+                            f.mtime.wrapping_mul(1_000_003) ^ f.size,
+                            Some(PathBuf::from(&f.path)),
+                        ),
+                    },
+                };
+                (Some((t, src)), word, more)
+            }
+            _ => (None, 0..0, 0),
+        };
+        drop(ix);
+        let Some((target, (source, key, stamp, path))) = cand else {
+            return self.respond(id, Value::Null);
+        };
+        let range = lsp_range(word.start, word.end);
+        let label = path
+            .as_deref()
+            .map(|p| self.location_label(p, target.line))
+            .unwrap_or_else(|| format!("line {}", target.line + 1));
+        let cache_key = format!(
+            "{key}\u{0}{}\u{0}{}\u{0}{}",
+            target.line, target.col, target.kind as u8
+        );
+        let roots = self.root_paths();
+        let max = self.shared.cfg.max_file_size();
+        let cache = self.hover_cache.clone();
+        let tx = self.conn_tx.clone();
+        let cancelled = self.cancelled.clone();
+        let rid = id.clone();
+        let lang = lang.to_string();
+        let ok = self.worker.run(Box::new(move || {
+            if take_cancelled(&cancelled, &rid) {
+                let _ = tx.send(cancelled_response(rid));
+                return;
+            }
+            let lock = |c: &Mutex<hover::Cache>| {
+                c.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&cache_key, stamp)
+            };
+            let snip = match lock(&cache) {
+                Some(s) => Some(s),
+                None => {
+                    let w = match &source {
+                        HoverSource::Text(t) => {
+                            Some(hover::window_from_bytes(t.as_bytes(), target.line))
+                        }
+                        HoverSource::File(p) => {
+                            let roots = features::canonical_roots(&roots);
+                            if features::file_readable(p, &roots, max) {
+                                std::fs::File::open(p)
+                                    .and_then(|f| hover::window_from_reader(f, target.line))
+                                    .ok()
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let s = w.and_then(|w| hover::snippet(&w, &target)).map(Arc::new);
+                    if let Some(s) = &s {
+                        cache.lock().unwrap_or_else(|p| p.into_inner()).put(
+                            cache_key,
+                            stamp,
+                            s.clone(),
+                        );
+                    }
+                    s
+                }
+            };
+            let v = match snip {
+                Some(s) => serde_json::to_value(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: hover::render(&s, &lang, &label, more),
+                    }),
+                    range: Some(range),
+                })
+                .unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            let _ = tx.send(Message::Response(Response::new_ok(rid, v)));
+        }));
+        if !ok {
+            self.respond(id, Value::Null);
+        }
+    }
+
+    fn prepare_call_hierarchy(
+        &mut self,
+        uri: &str,
+        pos: lsp_types::Position,
+    ) -> Vec<lsp_types::CallHierarchyItem> {
+        let Some(an) = self
+            .docs
+            .analysis(uri, &mut self.parsers, &self.shared.opts)
+        else {
+            return Vec::new();
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return Vec::new();
+        };
+        let ix = self.shared.read();
+        let outcome = resolve::analyze(
+            &ix,
+            doc,
+            &an,
+            pos,
+            Mode::Definition,
+            &mut self.parsers,
+            &self.shared.opts,
+        );
+        let resolve::Outcome::Cands {
+            resolver,
+            name,
+            cands,
+            ..
+        } = outcome
+        else {
+            return Vec::new();
+        };
+        let callable = |c: &resolve::Cand| {
+            c.kind == SymKind::Function || (c.kind == SymKind::MacroDecl && c.def)
+        };
+        let mut picked: Vec<resolve::Cand> = cands.into_iter().filter(callable).collect();
+        if picked.is_empty() {
+            // Something else ranked first (a macro, a variable): look for
+            // functions with that name.
+            let all: Vec<resolve::Cand> = resolver
+                .lookup(&name)
+                .into_iter()
+                .filter(callable)
+                .collect();
+            picked = resolve::rank(all, resolve::Ctx::Ident, Mode::Definition);
+        }
+        picked
+            .iter()
+            .filter_map(|c| {
+                let l = resolver.location(c)?;
+                let detail = match c.file {
+                    Some(f) => Path::new(&f.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    None => doc
+                        .path
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                };
+                Some(calls::item(&name, l.uri, c.line, c.col, detail))
+            })
+            .take(calls::MAX_ITEMS)
+            .collect()
     }
 
     fn reference_job(

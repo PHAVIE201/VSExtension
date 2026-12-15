@@ -1,8 +1,8 @@
 // C Nav Lite — VS Code client.
 //
 // Deliberately minimal: start the bundled language server (one process per
-// window, low priority), pass the settings, show a status bar item and offer
-// four commands. No network, no telemetry, no shell, no other processes.
+// window, low priority), pass the settings, show a status bar item (click:
+// quick pick) and offer four commands. No network, no telemetry, no shell, no other processes.
 // The only thing written to disk is the server's cache in this extension's
 // workspace storage (context.storageUri).
 
@@ -35,7 +35,12 @@ interface StatusParams {
   done: number;
   total: number;
   files: number;
+  symbols?: number;
+  lastIndexMs?: number;
 }
+
+let lastStatus: StatusParams | undefined;
+let lastReadyAt: Date | undefined;
 
 function cfg(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("cNavLite");
@@ -63,6 +68,11 @@ function initializationOptions(context: vscode.ExtensionContext): Record<string,
     logLevel: c.get<string>("logLevel", "error"),
     cppParser: c.get<boolean>("cppParser", true),
     extraKeywords: c.get<string[]>("extraKeywords", []),
+    definitionMacros: c.get<string[]>("definitionMacros"),
+    macroHeuristic: c.get<boolean>("macroHeuristic", true),
+    definitionFallback: c.get<boolean>("definitionFallback", true),
+    hover: { enable: c.get<boolean>("hover.enable", true) },
+    callHierarchy: { enable: c.get<boolean>("callHierarchy.enable", true) },
   };
 }
 
@@ -72,12 +82,34 @@ function setStatus(text: string, tooltip: string): void {
   status.show();
 }
 
+function num(n: number | undefined): string {
+  return (n ?? 0).toLocaleString("en-US");
+}
+
+function tooltip(p: StatusParams | undefined, state: string): string {
+  const lines = ["C Nav Lite", state];
+  if (p) {
+    lines.push(`Files: ${num(p.files)}`);
+    if (p.symbols !== undefined) {
+      lines.push(`Symbols: ${num(p.symbols)}`);
+    }
+  }
+  if (p?.lastIndexMs && lastReadyAt) {
+    const at = lastReadyAt.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+    lines.push(`Last index: ${(p.lastIndexMs / 1000).toFixed(1)} s (${at})`);
+  }
+  lines.push("Click for actions");
+  return lines.join("\n");
+}
+
 function onStatus(p: StatusParams): void {
+  lastStatus = p;
   if (p.state === "indexing") {
     const progress = p.total > 0 ? `${p.done}/${p.total}` : "…";
-    setStatus(`$(sync~spin) C Nav: indexing ${progress}`, "C Nav Lite is indexing — click to show the log");
+    setStatus(`$(compass) C Nav: indexing ${progress}`, tooltip(p, "Indexing"));
   } else {
-    setStatus(`$(database) C Nav: ${p.files} files`, "C Nav Lite index ready — click to show the log");
+    lastReadyAt = new Date();
+    setStatus(`$(compass) C Nav: ${num(p.files)} files`, tooltip(p, "Ready"));
   }
 }
 
@@ -90,7 +122,7 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
     setStatus("$(warning) C Nav: no server", `Server binary not found: ${bin}`);
     output.appendLine(`[error] server binary not found: ${bin} (wrong VSIX platform?)`);
     vscode.window.showWarningMessage(
-      "C Nav Lite: không tìm thấy server cho nền tảng này. Hãy cài đúng gói VSIX (win32-x64 / linux-x64)."
+      "C Nav Lite: no server for this platform. Install the matching VSIX (win32-x64 or linux-x64)."
     );
     return;
   }
@@ -154,9 +186,9 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
           output.appendLine(`[error] server stopped unexpectedly; restarting (${restarts}/${MAX_RESTARTS})`);
           return { action: CloseAction.Restart, handled: true };
         }
-        setStatus("$(warning) C Nav: stopped", "C Nav Lite server stopped — see the log");
+        setStatus("$(warning) C Nav: stopped", "C Nav Lite server stopped. Click for actions.");
         vscode.window
-          .showWarningMessage("C Nav Lite đã dừng sau nhiều lần lỗi. Xem log để biết chi tiết.", "Show Log")
+          .showWarningMessage("C Nav Lite stopped after repeated errors. See the log.", "Show Log")
           .then((choice) => {
             if (choice) {
               output.show(true);
@@ -171,12 +203,12 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
   client = c;
   // Disposed together with the client (stop() disposes the client).
   c.onNotification("cNavLite/status", onStatus);
-  setStatus("$(sync~spin) C Nav: starting", "C Nav Lite is starting");
+  setStatus("$(compass) C Nav: starting", "C Nav Lite is starting");
   try {
     await c.start();
   } catch (e) {
     output.appendLine(`[error] failed to start server: ${e}`);
-    setStatus("$(warning) C Nav: error", "C Nav Lite failed to start — see the log");
+    setStatus("$(warning) C Nav: error", "C Nav Lite failed to start. Click for actions.");
     client = undefined;
   }
 }
@@ -217,14 +249,14 @@ async function restart(context: vscode.ExtensionContext): Promise<void> {
 
 async function request<T>(method: string): Promise<T | undefined> {
   if (!client) {
-    vscode.window.showInformationMessage("C Nav Lite chưa chạy (mở một file C/C++ hoặc bật cNavLite.enable).");
+    vscode.window.showInformationMessage("C Nav Lite is not running. Open a C/C++ file or set cNavLite.enable.");
     return undefined;
   }
   try {
     return await client.sendRequest<T>(method);
   } catch (e) {
     output.appendLine(`[error] ${method}: ${e}`);
-    vscode.window.showWarningMessage("C Nav Lite: server chưa sẵn sàng, thử lại sau giây lát.");
+    vscode.window.showWarningMessage("C Nav Lite: server not ready, try again in a moment.");
     return undefined;
   }
 }
@@ -236,14 +268,28 @@ function mb(bytes: number): string {
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   output = vscode.window.createOutputChannel("C Nav Lite");
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
-  status.command = "cNavLite.showLog";
+  status.name = "C Nav Lite";
+  status.command = "cNavLite.menu";
   context.subscriptions.push(output, status);
 
   context.subscriptions.push(
+    // Status bar click (not listed in the command palette).
+    vscode.commands.registerCommand("cNavLite.menu", async () => {
+      const items: (vscode.QuickPickItem & { command: string })[] = [
+        { label: "$(refresh) Rebuild Index", command: "cNavLite.rebuildIndex" },
+        { label: "$(graph) Show Stats", command: "cNavLite.showStats" },
+        { label: "$(output) Show Log", command: "cNavLite.showLog" },
+        { label: "$(trash) Clear Cache", command: "cNavLite.clearCache" },
+      ];
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: "C Nav Lite" });
+      if (pick) {
+        await vscode.commands.executeCommand(pick.command);
+      }
+    }),
     vscode.commands.registerCommand("cNavLite.showLog", () => output.show(true)),
     vscode.commands.registerCommand("cNavLite.rebuildIndex", async () => {
       if (await request<string>("cNavLite/rebuildIndex")) {
-        setStatus("$(sync~spin) C Nav: indexing …", "C Nav Lite is re-indexing");
+        setStatus("$(compass) C Nav: indexing …", tooltip(lastStatus, "Indexing"));
       }
     }),
     vscode.commands.registerCommand("cNavLite.clearCache", async () => {
@@ -267,7 +313,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const lines = [
         `C Nav Lite ${s.version}`,
         `Files: ${s.files}`,
-        `Symbols: ${s.symbols} (names: ${s.names})`,
+        `Symbols: ${s.symbols} (names: ${s.names}, call sites: ${s.calls})`,
         `Index memory (estimated): ${mb(Number(s.indexBytes))}`,
         `Last indexing: ${s.lastIndexFiles} files parsed in ${(Number(s.lastIndexMs) / 1000).toFixed(1)} s`,
         `Cache: ${s.cacheLoadMs === null ? "not loaded" : `loaded in ${s.cacheLoadMs} ms`}, ${mb(Number(s.cacheBytes))}`,
@@ -279,7 +325,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       output.show(true);
       vscode.window.showInformationMessage(
-        `C Nav Lite: ${s.files} files, ${s.symbols} symbols, ~${mb(Number(s.indexBytes))}`
+        `C Nav Lite: ${num(Number(s.files))} files, ${num(Number(s.symbols))} symbols, ~${mb(Number(s.indexBytes))}`
       );
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {

@@ -63,9 +63,17 @@ impl Ctx {
             ),
             Ctx::Ident => matches!(
                 k,
-                Function | Variable | Macro | MacroFn | EnumConst | Typedef | Namespace | Class
+                Function
+                    | Variable
+                    | Macro
+                    | MacroFn
+                    | EnumConst
+                    | Typedef
+                    | Namespace
+                    | Class
+                    | MacroDecl
             ),
-            Ctx::Plain => !matches!(k, Field),
+            Ctx::Plain => !matches!(k, Field | Call),
         }
     }
 }
@@ -190,6 +198,9 @@ impl<'a> Resolver<'a> {
         };
         for idx in ix.lookup(name) {
             let Some(s) = ix.syms.get(idx) else { continue };
+            if s.kind() == SymKind::Call {
+                continue;
+            }
             let Some(f) = ix.file_of(idx) else { continue };
             if skip_key == Some(f.key.as_str()) {
                 continue;
@@ -209,7 +220,11 @@ impl<'a> Resolver<'a> {
         }
         if let Some(live) = self.live {
             if let Some(id) = live.strings.get(name) {
-                for s in live.syms.iter().filter(|s| s.name == id) {
+                for s in live
+                    .syms
+                    .iter()
+                    .filter(|s| s.name == id && s.kind != SymKind::Call)
+                {
                     out.push(Cand {
                         file: None,
                         line: s.line,
@@ -403,6 +418,27 @@ fn type_node_name<'s>(t: Node, src: &'s [u8]) -> Option<&'s [u8]> {
     }
 }
 
+/// Result of looking at the cursor position.
+pub enum Outcome<'a> {
+    /// Nothing to resolve (no identifier).
+    Nothing,
+    /// `#include` line: the matching files.
+    Include(Vec<Location>),
+    /// Local variable, parameter or label of the open document: byte offset
+    /// of its name and byte range of its declaration (in the document).
+    Local {
+        name: usize,
+        decl: std::ops::Range<usize>,
+    },
+    /// Name lookup: ranked best group of candidates (may be empty).
+    Cands {
+        resolver: Resolver<'a>,
+        name: Vec<u8>,
+        word: std::ops::Range<usize>,
+        cands: Vec<Cand<'a>>,
+    },
+}
+
 /// Main entry for definition/declaration requests.
 pub fn goto(
     ix: &Index,
@@ -413,6 +449,30 @@ pub fn goto(
     parsers: &mut Parsers,
     opts: &ExtractOptions,
 ) -> Vec<Location> {
+    match analyze(ix, doc, an, pos, mode, parsers, opts) {
+        Outcome::Nothing => Vec::new(),
+        Outcome::Include(v) => v,
+        Outcome::Local { name, decl: _ } => {
+            let (ln, col) = an.li.position(&an.buf, name);
+            let w = word_at(&an.buf, name).map_or(0, |w| utf16_len(&an.buf[w]) as u32);
+            loc(&doc.uri, ln, col, w).into_iter().collect()
+        }
+        Outcome::Cands {
+            resolver, cands, ..
+        } => locations(&resolver, &cands),
+    }
+}
+
+/// Resolve what the cursor names, without turning it into locations.
+pub fn analyze<'a>(
+    ix: &'a Index,
+    doc: &'a Doc,
+    an: &'a Analysis,
+    pos: Position,
+    mode: Mode,
+    parsers: &mut Parsers,
+    opts: &ExtractOptions,
+) -> Outcome<'a> {
     let r = Resolver::new(ix, doc, an);
     let offset = doc.offset(pos);
     let src = &an.buf[..];
@@ -422,17 +482,19 @@ pub fn goto(
     if let Some(inc) = an.includes.iter().find(|i| an.li.line_of(i.start) == line) {
         let res = include_targets(ix, doc, &String::from_utf8_lossy(&src[inc.clone()]));
         if !res.is_empty() {
-            return res;
+            return Outcome::Include(res);
         }
     }
 
     let Some(word) = word_at(src, offset) else {
-        return Vec::new();
+        return Outcome::Nothing;
     };
     let name = &src[word.clone()];
 
     let mut ctx = Ctx::Plain;
     let mut containers: Option<Vec<Vec<u8>>> = None;
+    // Macro whose argument the cursor is on (`RUN_TEST_GROUP(G)`).
+    let mut invoker: Option<Vec<u8>> = None;
     if let Some((tref, base)) = an.tree_at(offset, doc.lang, parsers, opts) {
         let tree = tref.get();
         let chunk = &src[base..];
@@ -444,12 +506,19 @@ pub fn goto(
             match node.kind() {
                 "identifier" => {
                     if let Some(l) = find_local(node, chunk, name) {
-                        let (ln, col) = an.li.position(src, base + l.name.start_byte());
-                        return loc(&doc.uri, ln, col, utf16_len(name) as u32)
-                            .into_iter()
-                            .collect();
+                        return Outcome::Local {
+                            name: base + l.name.start_byte(),
+                            decl: base + l.decl.start_byte()..base + l.decl.end_byte(),
+                        };
                     }
                     ctx = Ctx::Ident;
+                    invoker = node
+                        .parent()
+                        .filter(|p| p.kind() == "argument_list")
+                        .and_then(|p| p.parent())
+                        .and_then(|c| c.child_by_field_name("function"))
+                        .filter(|f| f.kind() == "identifier")
+                        .map(|f| text(chunk, f).to_vec());
                 }
                 "field_identifier" => {
                     ctx = Ctx::Field;
@@ -470,10 +539,11 @@ pub fn goto(
                 }
                 "statement_identifier" => {
                     if let Some(l) = find_label(node, chunk, name) {
-                        let (ln, col) = an.li.position(src, base + l.start_byte());
-                        return loc(&doc.uri, ln, col, utf16_len(name) as u32)
-                            .into_iter()
-                            .collect();
+                        let stmt = l.parent().unwrap_or(l);
+                        return Outcome::Local {
+                            name: base + l.start_byte(),
+                            decl: base + l.start_byte()..base + l.end_byte().max(stmt.start_byte()),
+                        };
                     }
                 }
                 "namespace_identifier" => ctx = Ctx::Type,
@@ -496,7 +566,16 @@ pub fn goto(
             cands = filtered;
         }
     }
-    rank(&r, cands, ctx, mode)
+    let mut cands = rank(cands, ctx, mode);
+    if let Some(inv) = &invoker {
+        prefer_related_macros(&mut cands, inv);
+    }
+    Outcome::Cands {
+        resolver: r,
+        name: name.to_vec(),
+        word,
+        cands,
+    }
 }
 
 /// Field-access / tag context guessed from the text (no syntax tree, or
@@ -619,8 +698,10 @@ fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Ve
     }
 }
 
-/// Context filter, definition/declaration preference, priority grouping.
-pub fn rank(r: &Resolver, cands: Vec<Cand>, ctx: Ctx, mode: Mode) -> Vec<Location> {
+/// Context filter, definition/declaration preference, priority grouping:
+/// the best group of equivalent candidates, best first, without duplicates,
+/// at most `DEFINITION_MAX_RESULTS`.
+pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode) -> Vec<Cand<'a>> {
     if cands.is_empty() {
         return Vec::new();
     }
@@ -661,19 +742,49 @@ pub fn rank(r: &Resolver, cands: Vec<Cand>, ctx: Ctx, mode: Mode) -> Vec<Locatio
     let best = (cands[0].tier, cands[0].deprio);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for c in cands.iter().filter(|c| (c.tier, c.deprio) == best) {
+    for c in cands.into_iter().filter(|c| (c.tier, c.deprio) == best) {
         let key = (c.file.map(|f| f.key.as_str()).unwrap_or(""), c.line, c.col);
         if !seen.insert(key) {
             continue;
         }
-        if let Some(l) = r.location(c) {
-            out.push(l);
-        }
+        out.push(c);
         if out.len() >= DEFINITION_MAX_RESULTS {
             break;
         }
     }
     out
+}
+
+/// Among macro-declared candidates, keep those declared by the macros that
+/// share the most `_`-separated words with the macro being invoked at the
+/// cursor: `RUN_TEST_GROUP(G)` prefers `TEST_GROUP(G)` and
+/// `TEST_GROUP_RUNNER(G)` over `TEST_SETUP(G)`.
+fn prefer_related_macros(cands: &mut Vec<Cand>, invoker: &[u8]) {
+    if cands.len() < 2 || cands.iter().any(|c| c.kind != SymKind::MacroDecl) {
+        return;
+    }
+    let words = |b: &[u8]| -> Vec<Vec<u8>> {
+        b.split(|&c| c == b'_')
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let inv = words(invoker);
+    let score = |c: &Cand| {
+        words(c.container)
+            .iter()
+            .filter(|w| inv.contains(w))
+            .count()
+    };
+    let best = cands.iter().map(score).max().unwrap_or(0);
+    if best > 0 {
+        cands.retain(|c| score(c) == best);
+    }
+}
+
+/// Locations of ranked candidates.
+pub fn locations(r: &Resolver, cands: &[Cand]) -> Vec<Location> {
+    cands.iter().filter_map(|c| r.location(c)).collect()
 }
 
 /// Files matching an `#include` path, best first.

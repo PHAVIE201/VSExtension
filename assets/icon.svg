@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>C Nav Lite</title>
+  <!-- Original artwork. Background tile, a thick "C" that doubles as a
+       compass ring, and a needle pointing out through the C's opening at a
+       target dot. Three colours: navy, white, amber. -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#17324D"/>
+  <!-- "C" / compass ring: open on the right (from -38 to +38 degrees). -->
+  <path d="M 189.5 80.0 A 78 78 0 1 0 189.5 176.0" fill="none" stroke="#FFFFFF"
+        stroke-width="28" stroke-linecap="round"/>
+  <!-- Needle: amber half points to the target, white half is the tail. -->
+  <polygon points="128,106 204,128 128,150" fill="#FFB000"/>
+  <polygon points="128,106 82,128 128,150" fill="#FFFFFF"/>
+  <circle cx="128" cy="128" r="10" fill="#17324D"/>
+  <!-- Target. -->
+  <circle cx="219" cy="128" r="11" fill="#FFB000"/>
+</svg>

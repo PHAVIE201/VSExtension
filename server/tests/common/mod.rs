@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use serde_json::{json, Value};
 
 /// Number of files in `testdata/` (see scripts/make_testdata.py).
-pub const TESTDATA_FILES: u64 = 22;
+pub const TESTDATA_FILES: u64 = 29;
 
 pub fn testdata() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -341,6 +341,33 @@ impl Lsp {
         let r = self.request(method, json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}));
         assert!(r.get("error").is_none(), "{r}");
         self.locations(&r)
+    }
+
+    /// Request with a text document position given by a `|` marker.
+    pub fn at_request(&mut self, method: &str, rel: &str, needle: &str, nth: usize) -> Value {
+        let (line, character) = self.pos(rel, needle, nth);
+        let uri = self.uri(rel);
+        let mut p = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+        if method == "textDocument/references" {
+            p["context"] = json!({"includeDeclaration": true});
+        }
+        let r = self.request(method, p);
+        assert!(r.get("error").is_none(), "{method}: {r}");
+        r
+    }
+
+    /// Markdown of a hover (empty string when there is none).
+    pub fn hover(&mut self, rel: &str, needle: &str, nth: usize) -> String {
+        let r = self.at_request("textDocument/hover", rel, needle, nth);
+        r["contents"]["value"].as_str().unwrap_or("").to_string()
+    }
+
+    /// Code block of a hover.
+    pub fn hover_code(&mut self, rel: &str, needle: &str, nth: usize) -> String {
+        let md = self.hover(rel, needle, nth);
+        let start = md.find('\n').map(|i| i + 1).unwrap_or(0);
+        let end = md.rfind("\n```").unwrap_or(md.len());
+        md[start..end.max(start)].to_string()
     }
 
     pub fn def(&mut self, rel: &str, needle: &str, nth: usize) -> Vec<(String, u32, u32)> {

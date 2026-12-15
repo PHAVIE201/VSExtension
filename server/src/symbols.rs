@@ -19,10 +19,16 @@ pub enum SymKind {
     Field = 9,
     Class = 10,
     Namespace = 11,
+    /// Identifier argument of a definition-like macro invocation, e.g. the
+    /// test name in `TEST(Group, Name) { ... }`.
+    MacroDecl = 12,
+    /// A call site (name = callee, container = calling function). Never a
+    /// definition: used for call hierarchy only.
+    Call = 13,
 }
 
 impl SymKind {
-    pub const ALL: [SymKind; 12] = [
+    pub const ALL: [SymKind; 14] = [
         SymKind::Function,
         SymKind::Variable,
         SymKind::Macro,
@@ -35,6 +41,8 @@ impl SymKind {
         SymKind::Field,
         SymKind::Class,
         SymKind::Namespace,
+        SymKind::MacroDecl,
+        SymKind::Call,
     ];
 
     pub fn from_u8(v: u8) -> Option<SymKind> {
@@ -67,6 +75,8 @@ impl SymKind {
             SymKind::Field => K::FIELD,
             SymKind::Class => K::CLASS,
             SymKind::Namespace => K::NAMESPACE,
+            SymKind::MacroDecl => K::FUNCTION,
+            SymKind::Call => K::FUNCTION,
         }
     }
 }

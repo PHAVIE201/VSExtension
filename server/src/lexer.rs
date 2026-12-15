@@ -237,12 +237,14 @@ enum BodyTok {
 }
 
 /// Scan `text`. `on_ident` is called with every identifier (for the
-/// references bloom filter).
+/// references bloom filter): `(identifier, hash, offset, brace depth)`. The
+/// depth is that of the surrounding code (0 = top level), also inside
+/// directives.
 #[allow(unused_assignments)]
 pub fn scan(
     text: &[u8],
     opts: &ScanOptions,
-    mut on_ident: impl FnMut(&[u8], u64, usize),
+    mut on_ident: impl FnMut(&[u8], u64, usize, u32),
 ) -> ScanResult {
     let mut r = ScanResult::default();
     let n = text.len();
@@ -438,7 +440,12 @@ pub fn scan(
                             k += 1;
                         }
                         let fl = k < n && text[k] == b'(';
-                        on_ident(&text[s..k], crate::hash::hash_bytes(&text[s..k]), s);
+                        on_ident(
+                            &text[s..k],
+                            crate::hash::hash_bytes(&text[s..k]),
+                            s,
+                            brace.clamp(0, u32::MAX as i64) as u32,
+                        );
                         cur_macro = Some(MacroDef {
                             name: s..k,
                             function_like: fl,
@@ -475,7 +482,7 @@ pub fn scan(
                 }
                 let ident = &text[s..i];
                 let h = crate::hash::hash_bytes(ident);
-                on_ident(ident, h, s);
+                on_ident(ident, h, s, brace.clamp(0, u32::MAX as i64) as u32);
                 match dir {
                     Dir::None => {
                         last_sig = b'a';
@@ -808,7 +815,7 @@ mod tests {
                 keywords: &kw,
                 chunk_size: 0,
             },
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         let mut buf = src.as_bytes().to_vec();
         apply_edits(&mut buf, &r.edits);
@@ -920,7 +927,7 @@ mod tests {
                 keywords: &kw,
                 chunk_size: 500,
             },
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         assert!(r.boundaries.len() > 5);
         for &b in &r.boundaries {
@@ -951,9 +958,21 @@ mod tests {
                 keywords: &kw,
                 chunk_size: 0,
             },
-            |i, _, _| ids.push(String::from_utf8_lossy(i).into_owned()),
+            |i, _, _, _| ids.push(String::from_utf8_lossy(i).into_owned()),
         );
         assert_eq!(ids, vec!["int", "foo", "char", "s"]);
+        let mut depths = Vec::new();
+        scan(
+            b"int a; void f(void) { int b; { c; } }\n#define D\nint e;",
+            &ScanOptions {
+                keywords: &kw,
+                chunk_size: 0,
+            },
+            |i, _, _, d| depths.push((String::from_utf8_lossy(i).into_owned(), d)),
+        );
+        let get = |n: &str| depths.iter().find(|x| x.0 == n).unwrap().1;
+        assert_eq!((get("a"), get("f"), get("b"), get("c")), (0, 0, 1, 2));
+        assert_eq!((get("D"), get("e")), (0, 0));
     }
 
     #[test]
@@ -966,7 +985,7 @@ mod tests {
                 keywords: &kw,
                 chunk_size: 0,
             },
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         let mut buf = src.to_vec();
         apply_edits(&mut buf, &r.edits);

@@ -7,7 +7,11 @@ target workload: ~5,000 files, ~500 MB in total, a few register headers of
 macros, plus driver-like modules that use them.
 
 Usage:
-  python3 scripts/gen_fake_repo.py OUT_DIR [--modules 2495] [--scale 1.0]
+  python3 scripts/gen_fake_repo.py OUT_DIR [--modules 2495] [--scale 1.0] [--calls 0]
+
+--calls N adds N function calls to every generated function body (the
+default repository has none; N=3 gives a call-heavy variant for measuring
+the call hierarchy index).
 """
 import argparse
 import os
@@ -64,7 +68,7 @@ def reg_header(path, idx, target_mb, rnd):
     return p
 
 
-def module_files(m, nmods, periphs, rnd, c_kb, h_kb):
+def module_files(m, nmods, periphs, rnd, c_kb, h_kb, calls=0):
     mod = f"Mod{m:04d}"
     h = [f"#ifndef {mod.upper()}_H\n#define {mod.upper()}_H\n#include \"types.h\"\n"]
     h.append(f"#define {mod.upper()}_MAX_CH {rnd.randint(1, 16)}u\n")
@@ -92,6 +96,11 @@ def module_files(m, nmods, periphs, rnd, c_kb, h_kb):
         hidx = rnd.randrange(len(periphs))
         pidx = rnd.randrange(periphs[hidx])
         other = f"Mod{rnd.randrange(nmods):04d}_Func0"
+        extra = "".join(
+            f"    counter += Mod{rnd.randrange(nmods):04d}_Func{rnd.randrange(2)}(ch, NULL_PTR);\n"
+            if j % 2 == 0 or not funcs else f"    counter += {funcs[rnd.randrange(len(funcs))]}(ch, cfg);\n"
+            for j in range(calls)
+        )
         body = (
             f"uint32 {fn}(uint8 ch, const {mod}_CfgType *cfg)\n{{\n"
             f"    uint32 counter = 0u;\n    uint32 i;\n    {mod}_CfgType *p = &{mod}_Cfg[ch];\n"
@@ -100,7 +109,7 @@ def module_files(m, nmods, periphs, rnd, c_kb, h_kb):
             f"        H{hidx}P{pidx}.R0.BIT.B0_R0 = (uint32)(i & 1u);\n"
             f"        p->cnt.err = H{hidx}P{pidx}R1;\n    }}\n"
             f"    if ({mod}_State == {mod.upper()}_ERROR)\n    {{\n        counter = 0u; /* reset */\n    }}\n"
-            f"    (void){other};\n"
+            f"    (void){other};\n{extra}"
             f"    return counter + p->timeout;\n}}\n\n"
         )
         c.append(body)
@@ -115,6 +124,7 @@ def main():
     ap.add_argument("--modules", type=int, default=2495)
     ap.add_argument("--scale", type=float, default=1.0, help="scale huge headers and module sizes")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--calls", type=int, default=0, help="function calls added to every function body")
     args = ap.parse_args()
     rnd = random.Random(args.seed)
     os.makedirs(os.path.join(args.out, "include"), exist_ok=True)
@@ -126,7 +136,7 @@ def main():
     for m in range(args.modules):
         d = os.path.join(args.out, "src", f"grp{m // 50:02d}", f"mod{m:04d}")
         os.makedirs(d, exist_ok=True)
-        h, c = module_files(m, args.modules, periphs, rnd, c_kb=100 * args.scale, h_kb=30 * args.scale)
+        h, c = module_files(m, args.modules, periphs, rnd, c_kb=100 * args.scale, h_kb=30 * args.scale, calls=args.calls)
         with open(os.path.join(d, f"mod{m:04d}.h"), "w", newline="\n") as f:
             f.write(h)
         with open(os.path.join(d, f"mod{m:04d}.c"), "w", newline="\n") as f:

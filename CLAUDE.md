@@ -1,56 +1,65 @@
-# CLAUDE.md — C Nav Lite (tóm tắt yêu cầu gốc cho các phiên sau)
+# CLAUDE.md — C Nav Lite (summary of the requirements, for later sessions)
 
-## Mục tiêu
-VS Code extension **"C Nav Lite"** (id `c-nav-lite`): chỉ làm **Go to Definition kiểu Tag Parser** cho
-C/C++ nhúng (firmware CAN/LIN/FlexRay cho MCU Renesas; compiler GHS/IAR/CC-RH; header thanh ghi
-hàng chục MB). Không cần build, không cần `compile_commands.json`. KHÔNG làm IntelliSense,
-completion, hover, diagnostics, formatting, rename, semantic tokens, code lens, inlay hints.
-Ưu tiên: **an toàn > nhẹ > nhanh > nhiều tính năng**. Chạy phía remote (Remote-SSH tới Windows x64).
+## Goal
+VS Code extension **"C Nav Lite"** (id `c-nav-lite`): tag-parser style navigation for embedded
+C/C++ (CAN/LIN/FlexRay firmware for Renesas MCUs; GHS/IAR/CC-RH compilers; register headers of
+tens of MB). No build, no `compile_commands.json`. Provided: definition, declaration, outline,
+workspace symbols, references, hover preview (v0.2.0) and name-based call hierarchy (v0.2.0).
+NOT provided: completion, diagnostics, formatting, rename, semantic tokens, code lens, inlay hints.
+Priorities: **safety > lightweight > fast > features**. Runs on the remote side (Remote-SSH to
+Windows x64).
 
-## Kiến trúc
-- `server/`: Rust, crate `c-nav-lite-server` (lib `c_nav_lite`), `lsp-server` + `lsp-types` đồng bộ,
-  `tree-sitter` + `tree-sitter-c` (+ `tree-sitter-cpp`, tắt được bằng setting `cppParser`).
-  `#![forbid(unsafe_code)]`. Một tiến trình server / cửa sổ; không sinh tiến trình con.
-- `client/`: TypeScript tối thiểu (`vscode-languageclient`): khởi động server (độ ưu tiên thấp),
-  truyền cấu hình, status bar, 4 lệnh. `extensionKind: ["workspace"]`, kích hoạt `onLanguage:c/cpp`.
-- VSIX theo nền tảng kèm binary: `win32-x64` (bắt buộc) + `linux-x64`.
+## Architecture
+- `server/`: Rust, crate `c-nav-lite-server` (lib `c_nav_lite`), synchronous `lsp-server` +
+  `lsp-types`, `tree-sitter` + `tree-sitter-c` (+ `tree-sitter-cpp`, switchable with `cppParser`).
+  `#![forbid(unsafe_code)]`. One server process per window; no child processes.
+- `client/`: minimal TypeScript (`vscode-languageclient`): starts the server (low priority),
+  passes settings, status bar (click: quick pick), 4 commands. `extensionKind: ["workspace"]`,
+  activation `onLanguage:c/cpp`.
+- Platform VSIX with the binary: `win32-x64` (required) + `linux-x64`.
+- `assets/icon.svg` (source) → `assets/icon-128.png`, `icon-256.png` via `scripts/export-icon.mjs`.
 
-## Tính năng
-definition (hàm, biến toàn cục, macro, struct/union/enum, typedef, enum const, field kể cả struct
-thanh ghi lồng nhau/bitfield, biến cục bộ/tham số theo scope, `#include`), declaration,
-documentSymbol, workspace/symbol (prefix + fuzzy, max 200), references (token match, max 500, tắt được).
-Ưu tiên kết quả: scope cục bộ > cùng file > cùng thư mục > file include trực tiếp > còn lại;
-định nghĩa > khai báo; thư mục test/sample/example xếp sau. Tối đa 50 kết quả (Peek).
-Field chain `p->a.b.c`: suy kiểu rẻ (biến cục bộ/toàn cục/macro thanh ghi) rồi lọc theo struct.
+## Features
+definition (functions, globals, macros, struct/union/enum, typedef, enum constants, fields incl.
+nested register structs/bitfields, locals/parameters by scope, `#include`, macro-declared names
+such as `TEST(Group, Name)`), declaration, documentSymbol, workspace/symbol (prefix + fuzzy, max
+200), references (token match, max 500, can be disabled), hover (definition lines ≤ 8 + doc
+comment ≤ 6, LRU 64, files read on demand), call hierarchy (call sites indexed as `Call` symbols,
+≤ 200 per level), definition fallback (top-level occurrences, ≤ 20).
+Ranking: local scope > same file > same folder > directly included > rest; definition >
+declaration; test/sample/example folders last. At most 50 results (Peek).
 
 ## Index & cache
-Quét theo đuôi (.c .h .cpp .hpp .cc .hh .inc), tôn trọng `.gitignore`, loại `.git .svn .vs .vscode
-.cache node_modules build out Debug Release` + glob `exclude`. Đọc BYTES (không giả định UTF-8),
-vị trí LSP UTF-16, CRLF. Bỏ file > `maxFileSizeMB` (64). Lexer `#define` độc lập với parse.
-Thread pool giới hạn (`threads`, mặc định 2). Cập nhật tăng dần (watched files/didSave/didOpen,
-mtime+size, debounce 300 ms). Cache MỘT file nhị phân trong `context.storageUri` (version +
-checksum, ghi tmp + rename, ≤ 1 lần/30 s). KHÔNG BAO GIỜ ghi vào repo.
+Extensions .c .h .cpp .hpp .cc .hh .inc; honours `.gitignore`; skips `.git .svn .vs .vscode .cache
+node_modules build out Debug Release` + `exclude` globs. Reads BYTES (no UTF-8 assumption), LSP
+UTF-16 positions, CRLF. Skips files > `maxFileSizeMB` (64). `#define` lexer independent of the
+parse. Bounded thread pool (`threads`, default 2). Incremental updates (watched files, didSave,
+didOpen, mtime+size, 300 ms debounce). ONE binary cache file in `context.storageUri` (version +
+checksum, tmp + rename, at most every 30 s). NEVER write into the repository.
 
-## Mục tiêu hiệu năng
-Repo ~5.000 file / ~500 MB (vài header 20–50 MB): index đầu < 60 s (2 thread), nạp cache < 2 s,
-RAM rảnh < 300 MB, definition p95 < 50 ms, 0% CPU khi rảnh.
+## Performance targets
+Repo of ~5,000 files / ~500 MB (some 20–50 MB headers): first index < 60 s (2 threads), cache load
+< 2 s, idle RAM < 300 MB (and within +20% of v0.1.0), definition p95 < 50 ms, 0% idle CPU.
 
-## An toàn (bắt buộc)
-Chỉ đọc repo; không mạng, không telemetry, không tiến trình con ngoài server, không đọc ngoài
-workspace (không theo symlink), không formatter/keybinding/đổi setting. Server chết → client
-restart tối đa 3 lần rồi báo nhẹ nhàng. `cargo audit`, `cargo deny`, `npm audit` trong CI.
-Dữ liệu test: chỉ code C tự viết/sinh tự động.
+## Safety (mandatory)
+Read-only on the repository; no network, no telemetry, no child process besides the server, no
+reads outside the workspace (no symlinks), no formatter/keybinding/settings changes. Server crash →
+client restarts it at most 3 times, then a quiet warning. `cargo audit`, `cargo deny`, `npm audit`
+in CI. Test data: only self-written or generated C.
 
 ## Settings (`cNavLite.`)
 enable, exclude, fileExtensions, maxFileSizeMB, threads, lowPriority, references.enable,
-references.maxResults, workspaceSymbol.maxResults, deprioritizeFolders, logLevel
-(+ bổ sung: cppParser, extraKeywords — xem PROGRESS.md).
+references.maxResults, workspaceSymbol.maxResults, deprioritizeFolders, logLevel, cppParser,
+extraKeywords, definitionMacros, macroHeuristic, definitionFallback, hover.enable,
+callHierarchy.enable. All UI text in English, one short sentence per setting.
 
-## Quy trình
-Phase 0–10 (xem PROGRESS.md). Mỗi phase: code → test → commit → cập nhật PROGRESS.md.
-Phase 10 = tự review ≥ 3 vòng. Cuối cùng: PR vào `main` + tag `v0.1.0` (release workflow sinh VSIX).
+## Process
+Log decisions and benchmark numbers in PROGRESS.md. Release: bump the version in
+`client/package.json` (+ `server/Cargo.toml`), merge into `main`; `release.yml` builds both VSIX,
+creates tag `v<version>` and the GitHub Release.
 
-## Lệnh hữu ích
+## Useful commands
 - `cd server && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --release`
-- `python3 scripts/make_testdata.py` (tái tạo testdata), `python3 scripts/gen_fake_repo.py` + `python3 scripts/bench.py` (benchmark)
+- `python3 scripts/make_testdata.py` (regenerate testdata), `python3 scripts/gen_fake_repo.py` +
+  `python3 scripts/bench.py` (benchmark)
 - `cd client && npm ci && npm run lint && npm run build && npx vsce package --target linux-x64`

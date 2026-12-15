@@ -6,11 +6,13 @@
 #[macro_use]
 pub mod log;
 pub mod cache;
+pub mod calls;
 pub mod config;
 pub mod docs;
 pub mod extract;
 pub mod features;
 pub mod hash;
+pub mod hover;
 pub mod index;
 pub mod indexer;
 pub mod lexer;
