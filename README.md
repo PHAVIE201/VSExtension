@@ -180,9 +180,10 @@ cd server && cargo test --release && cargo build --release
 cd client && npm ci && mkdir -p bin && cp ../server/target/release/c-nav-lite-server bin/ && npx vsce package --target linux-x64
 ```
 
-Release: đẩy tag `v*` → workflow `release.yml` build server cho `x86_64-pc-windows-msvc` và
+Release: workflow `release.yml` build server cho `x86_64-pc-windows-msvc` và
 `x86_64-unknown-linux-gnu`, đóng gói `c-nav-lite-win32-x64-*.vsix` + `c-nav-lite-linux-x64-*.vsix`
-và đính vào GitHub Release. Cấu trúc repo: `server/` (Rust LSP), `client/` (extension TypeScript),
+và đính vào GitHub Release — tự động khi merge vào `main` một `version` mới trong
+`client/package.json` (tag `v<version>` được workflow tạo), hoặc khi đẩy tag `v*`. Cấu trúc repo: `server/` (Rust LSP), `client/` (extension TypeScript),
 `testdata/` (C tự viết), `scripts/` (sinh testdata, repo giả, benchmark), `.github/workflows/`.
 
 ## English summary
