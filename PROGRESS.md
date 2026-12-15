@@ -99,3 +99,15 @@
 
 Ghi nhận (không sửa): cột có thể lệch trên dòng chứa ký tự Shift-JIS **đứng trước** tên symbol nếu
 người dùng đặt `files.encoding` khác UTF-8 (dòng vẫn đúng) → ghi vào README.
+
+### Vòng 2 (extract.rs, lexer.rs, features.rs/references, cache.rs, scan.rs, config.rs, workflows)
+| # | Vấn đề | Mức | Sửa | Test |
+|---|---|---|---|---|
+| 1 | Struct/union lồng nhau sâu bất thường: `type_spec`/`field_type` gọi `members(…, 0)` reset độ sâu → đệ quy không giới hạn → **tràn stack = process abort** (không bắt được bằng `catch_unwind`), server chết lặp lại mỗi lần index file đó | **cao** | bộ đếm `nest` toàn Walker, tối đa 100 thân aggregate lồng nhau | `absurd_nesting_does_not_overflow_the_stack` (20 000 cấp struct / `#ifdef` / namespace trên stack 1 MB; xác nhận test abort khi bỏ guard) |
+| 2 | References đọc file bằng `metadata()` (theo symlink): file đã index rồi bị thay bằng symlink ra ngoài → đọc ngoài workspace | **cao** (an toàn) | `symlink_metadata` + đường dẫn thật phải nằm trong một workspace folder | `references_never_read_a_file_swapped_for_a_symlink` (xác nhận test đỏ khi bỏ fix) |
+| 3 | `GitignoreCache` dùng `is_file()` (theo symlink) cho `.gitignore` | thấp | `symlink_metadata` | review |
+| 4 | Đã rà: lexer tuyến tính, `serde_json` có giới hạn đệ quy 128, cache `len()` chặn độ dài theo số byte còn lại, save lỗi không retry vòng lặp, `threads`/`maxFileSizeMB`/`maxResults` được kẹp biên, `expr_containers`/`scan_block`/`find_function_declarator` có giới hạn độ sâu | — | — | — |
+
+Ghi nhận (không sửa): crate `ignore` mở `.gitignore`/`.ignore` theo tên khi quét đầu (nếu chính file
+ignore là symlink thì nó được đọc, chỉ để so khớp mẫu, không bao giờ được index). Khi index lần đầu,
+merge một header 50 MB giữ write lock ~0,3 s → một lệnh definition có thể chờ chừng đó.

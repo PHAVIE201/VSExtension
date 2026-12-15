@@ -269,7 +269,10 @@ impl GitignoreCache {
                 let mut any = false;
                 for name in [".gitignore", ".ignore"] {
                     let p = dir.join(name);
-                    if p.is_file() {
+                    // Never follow a symlinked ignore file.
+                    let real_file =
+                        std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
+                    if real_file {
                         any = true;
                         if let Some(e) = b.add(&p) {
                             crate::log_debug!("{}: {e}", p.display());
