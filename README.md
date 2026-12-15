@@ -113,6 +113,11 @@ Xoá: lệnh **C Nav: Clear Cache** (hoặc xoá file trên). Cache hỏng / kh�
 - References là so khớp token theo tên (có lọc theo scope với biến cục bộ), không phân biệt ngữ nghĩa.
 - Vị trí cột tối đa 262 143, dòng tối đa 134 triệu (file bệnh lý mới chạm tới).
 - Symlink bị bỏ qua (an toàn: không đọc ngoài workspace).
+- Vị trí tính theo cách VS Code hiển thị file mở dạng UTF-8 (mặc định). Nếu bạn đặt `files.encoding`
+  khác (vd `shiftjis`) thì cột có thể lệch trên những dòng có ký tự đa byte **đứng trước** tên symbol
+  (dòng vẫn đúng).
+- Đổi tên/di chuyển cả thư mục: file trong thư mục mới được index ở lần mở workspace sau, hoặc chạy
+  **C Nav: Rebuild Index** ngay.
 
 ## Hiệu năng (đo thật)
 

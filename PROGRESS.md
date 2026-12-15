@@ -83,3 +83,19 @@
   hết trùng hashbrown); `npm audit` 0 lỗ hổng. Client: restart tối đa 3 lần, rồi cảnh báo nhẹ.
 - Phase 9: README đầy đủ (VN + EN), CHANGELOG; VSIX linux-x64 1,86 MB đóng gói thành công cục bộ;
   CI GitHub xanh trên ubuntu-latest + windows-latest.
+
+## Phase 10 — tự review
+
+### Vòng 1 (server.rs, indexer.rs, resolve.rs, docs.rs, text.rs, uri.rs, client)
+| # | Vấn đề | Mức | Sửa | Test |
+|---|---|---|---|---|
+| 1 | `shutdown` tới khi indexer đang nạp cache → `full_scan` reset `abort=false` rồi index cả repo trước khi xử lý Shutdown (tắt chậm hàng chục giây, client hết timeout 5 s) | cao | cờ `stopping` không bao giờ bị xoá; `begin_scan()` từ chối scan mới | (race, kiểm bằng review) |
+| 2 | Xoá **thư mục** không phát sự kiện khớp `**/*.{c,h,…}` → symbol của file đã xoá còn trong index tới lần mở sau | trung bình | client thêm watcher chỉ-nghe-xoá `**/*`; server đã có `remove_prefix` | `incremental_updates_from_file_events` (xoá thư mục) |
+| 3 | `#include "../x/y.h"` / `"./y.h"` không resolve (so hậu tố còn `../`) | trung bình | `include_suffix()` bỏ `./`, `../` đầu chuỗi | `suffix_matching`, `includes_and_same_name_files` (testdata `app/rel/rel_include.c`) |
+| 4 | Cột UTF-16 tính lại từ đầu dòng mỗi symbol → O(n²) với file sinh tự động một dòng nhiều MB | trung bình | checkpoint UTF-16 mỗi 4 KB trong dòng dài (cắt trước byte ASCII nên cộng dồn chính xác) | `long_lines_use_checkpoints`; dòng 3,6 MB / 300K symbol: 1,1 s |
+| 5 | Lệnh client không bắt lỗi khi request bị reject (server đang restart); handler notification dồn vào `context.subscriptions` sau mỗi restart | thấp | `request()` try/catch + cảnh báo nhẹ; client `dispose()` khi dừng | lint/build |
+| 6 | `unreachable!()` trong dựng outline | thấp | `let … else { break }` | unit test hiện có |
+| 7 | Clippy mới (`chunks_exact_to_as_chunks`, kích hoạt do MSRV 1.88) làm CI đỏ | — | `as_chunks` | CI xanh |
+
+Ghi nhận (không sửa): cột có thể lệch trên dòng chứa ký tự Shift-JIS **đứng trước** tên symbol nếu
+người dùng đặt `files.encoding` khác UTF-8 (dòng vẫn đúng) → ghi vào README.
