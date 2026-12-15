@@ -316,6 +316,8 @@ pub struct RefJob {
     pub current_dir: Option<String>,
     /// Other open documents (key -> (uri, text)): searched in their live state.
     pub open: Vec<(String, String, std::sync::Arc<String>)>,
+    /// Workspace folders: files are only read when really inside one.
+    pub roots: Vec<std::path::PathBuf>,
 }
 
 pub fn references(
@@ -378,6 +380,11 @@ pub fn references(
         (files, decls)
     };
     files.sort();
+    let roots: Vec<String> = job
+        .roots
+        .iter()
+        .filter_map(|r| crate::indexer::canonical_key(r))
+        .collect();
     if !job.include_declaration {
         if let Some(k) = &job.current_key {
             out.retain(|l| {
@@ -394,9 +401,16 @@ pub fn references(
         let (bytes, uri): (&[u8], String) = match open {
             Some((_, uri, t)) => (t.as_bytes(), uri.clone()),
             None => {
-                match std::fs::metadata(&path) {
-                    Ok(m) if m.is_file() && m.len() <= max_file_size => {}
+                // Never follow a symlink, never read outside the workspace
+                // (the file may have changed since it was indexed).
+                match std::fs::symlink_metadata(&path) {
+                    Ok(m) if m.file_type().is_file() && m.len() <= max_file_size => {}
                     _ => continue,
+                }
+                let inside = crate::indexer::canonical_key(Path::new(&path))
+                    .is_some_and(|k| roots.iter().any(|r| crate::uri::is_within_native(&k, r)));
+                if !inside {
+                    continue;
                 }
                 owned = match std::fs::read(&path) {
                     Ok(b) => b,

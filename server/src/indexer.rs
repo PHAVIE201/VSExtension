@@ -634,18 +634,18 @@ fn parse_one(f: &Found, parsers: &mut Parsers, shared: &Shared) -> Parsed {
 /// Canonical check that `path` really lives inside `root` (no symlinked
 /// parent directory leading outside).
 pub fn path_inside_root(path: &Path, root: &Path) -> bool {
-    match (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
-        (Ok(p), Ok(r)) => {
-            let pk = path_key(&PathBuf::from(crate::uri::strip_verbatim(
-                &p.to_string_lossy(),
-            )));
-            let rk = path_key(&PathBuf::from(crate::uri::strip_verbatim(
-                &r.to_string_lossy(),
-            )));
-            is_within_native(&pk, &rk)
-        }
+    match (canonical_key(path), canonical_key(root)) {
+        (Some(pk), Some(rk)) => is_within_native(&pk, &rk),
         _ => false,
     }
+}
+
+/// Key of the real (symlink-free) path, if it exists.
+pub fn canonical_key(path: &Path) -> Option<String> {
+    let p = std::fs::canonicalize(path).ok()?;
+    Some(path_key(&PathBuf::from(crate::uri::strip_verbatim(
+        &p.to_string_lossy(),
+    ))))
 }
 
 /// The cache directory must not be inside a workspace folder (we never

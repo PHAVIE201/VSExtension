@@ -17,6 +17,9 @@ pub const CHUNK_SIZE: usize = 512 * 1024;
 /// A single tree-sitter parse may not take longer than this.
 const PARSE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEPTH: usize = 256;
+/// Limit on nested struct/union/enum bodies (they recurse through several
+/// functions and restart `depth`): a stack overflow cannot be caught.
+const MAX_NEST: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -265,6 +268,7 @@ pub fn extract_with(
                     li: &li,
                     out: &mut out,
                     cpp,
+                    nest: 0,
                 };
                 w.top(tree.root_node(), 0, 0);
                 if keep_tree && starts.len() == 1 {
@@ -291,6 +295,7 @@ struct Walker<'a> {
     li: &'a LineIndex,
     out: &'a mut FileSymbols,
     cpp: bool,
+    nest: usize,
 }
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
@@ -621,6 +626,15 @@ impl<'a> Walker<'a> {
     }
 
     fn members(&mut self, list: Node, container: u32, depth: usize) {
+        if self.nest >= MAX_NEST {
+            return;
+        }
+        self.nest += 1;
+        self.members_body(list, container, depth);
+        self.nest -= 1;
+    }
+
+    fn members_body(&mut self, list: Node, container: u32, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -669,7 +683,7 @@ impl<'a> Walker<'a> {
     }
 
     fn enumerators(&mut self, list: Node, container: u32, depth: usize) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || self.nest >= MAX_NEST {
             return;
         }
         for c in named_children(list) {
@@ -945,6 +959,44 @@ pub mod tests {
             .find(|s| e.symbols.name(s) == b"yy")
             .unwrap();
         assert_eq!((y.line, y.col), (1, 5));
+    }
+
+    #[test]
+    fn absurd_nesting_does_not_overflow_the_stack() {
+        let n = 20_000;
+        let src = format!(
+            "{}int deep_field;{}\nint after_deep;\n",
+            "struct S { struct { ".repeat(n),
+            "} m; };".repeat(n)
+        );
+        // Run on a thread with a small stack, like the parse threads.
+        let r = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || syms(&src))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(r.iter().any(|s| s.0 == "S"));
+        // Nested #if blocks and C++ namespaces recurse through `top`.
+        let src = format!(
+            "{}int deep_var;\n{}",
+            "#ifdef A\n".repeat(n),
+            "#endif\n".repeat(n)
+        );
+        let ns = format!(
+            "{}int deep_var;{}",
+            "namespace n { ".repeat(n),
+            "}".repeat(n)
+        );
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                syms(&src);
+                syms_lang(&ns, Lang::Cpp);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

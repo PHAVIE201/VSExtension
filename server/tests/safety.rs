@@ -210,3 +210,36 @@ fn files_outside_the_workspace_are_not_read() {
     assert_eq!(ws.as_array().unwrap().len(), 0);
     l.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn references_never_read_a_file_swapped_for_a_symlink() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("swap.c"), "int swap_symbol;\n").unwrap();
+    std::fs::write(
+        f.root.join("use_swap.c"),
+        "int use_swap(void) { return swap_symbol; }\n",
+    )
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("secret.c"),
+        "int swap_symbol; int leak = swap_symbol;\n",
+    )
+    .unwrap();
+    let mut l = Lsp::start(&f.root, Some(&f.storage), json!({}));
+    l.wait_ready();
+    // After indexing, the file becomes a symlink to outside the workspace
+    // (no file event reaches the server).
+    std::fs::remove_file(f.root.join("swap.c")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.c"), f.root.join("swap.c")).unwrap();
+    l.open("use_swap.c");
+    let (line, ch) = l.pos("use_swap.c", "return |swap_symbol", 0);
+    let r = l.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": l.uri("use_swap.c")}, "position": {"line": line, "character": ch}, "context": {"includeDeclaration": true}}),
+    );
+    let files: Vec<String> = l.locations(&r).into_iter().map(|x| x.0).collect();
+    assert_eq!(files, vec!["use_swap.c".to_string()]);
+    l.shutdown();
+}

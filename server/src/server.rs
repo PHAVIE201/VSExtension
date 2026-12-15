@@ -481,6 +481,13 @@ impl Server {
             current_key: doc.key.clone(),
             current_dir,
             open,
+            roots: self
+                .shared
+                .filter()
+                .roots
+                .iter()
+                .map(|r| r.path.clone())
+                .collect(),
         })
     }
 
