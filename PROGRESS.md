@@ -5,16 +5,16 @@
 | Phase | Nội dung | Trạng thái |
 |---|---|---|
 | 0 | Khung repo, CLAUDE.md, PROGRESS.md, LICENSE, CI cơ bản | ✅ |
-| 1 | Server LSP tối thiểu + client + status bar | 🔄 (server xong, client đang làm) |
+| 1 | Server LSP tối thiểu + client + status bar | ✅ |
 | 2 | Trích symbol tree-sitter-c + lexer `#define` + test | ✅ |
 | 3 | Index song song, exclude, .gitignore, encoding, giới hạn kích thước + test | ✅ |
 | 4 | definition/declaration (toàn cục, scope cục bộ, include, field chain) + ưu tiên + test | ✅ |
 | 5 | documentSymbol, workspaceSymbol, references có giới hạn | ✅ |
 | 6 | Cập nhật tăng dần + cache đĩa + test cache | ✅ |
-| 7 | Tối ưu RAM/CPU, độ ưu tiên thấp, benchmark | ⏳ |
-| 8 | Test an toàn, cargo audit/deny, xử lý lỗi & tự khởi động lại | 🔄 (test an toàn xong) |
-| 9 | Release workflow, VSIX, README, CHANGELOG | ⏳ |
-| 10 | Tự review ≥ 3 vòng | ⏳ |
+| 7 | Tối ưu RAM/CPU, độ ưu tiên thấp, benchmark | ✅ |
+| 8 | Test an toàn, cargo audit/deny, xử lý lỗi & tự khởi động lại | ✅ |
+| 9 | Release workflow, VSIX, README, CHANGELOG | ✅ |
+| 10 | Tự review ≥ 3 vòng | 🔄 |
 
 ## Quyết định thiết kế (chỗ mơ hồ → phương án đã chọn, lý do)
 
@@ -52,9 +52,34 @@
     `cNavLite.extraKeywords`. `.h` luôn parse bằng grammar C.
 13. **Không có global gitignore / gitignore của thư mục cha**: walker chỉ đọc file ignore nằm
     trong workspace (an toàn: không đọc ngoài workspace).
-14. **Lưu trữ symbol**: interner một arena, symbol 28 byte trong các chunk cố định 64K phần tử
+14. **Lưu trữ symbol**: interner một arena, symbol **20 byte** trong các chunk cố định 64K phần tử
    (không có đỉnh RAM khi Vec tăng gấp đôi), danh sách theo tên dạng chuỗi liên kết trong mảng.
+   Id chuỗi 26 bit (67 triệu tên), cột 18 bit nằm ở các bit dư, dòng 27 bit; **không lưu file id
+   trong symbol**: mỗi file sở hữu một dải symbol liên tục, file chủ được tìm bằng binary search
+   trên danh sách dải (`ranges`). Ban đầu 28 byte → RAM rảnh 437 MB; sau tối ưu 281 MB.
+15. **glibc malloc trên Linux**: sau index lần đầu, glibc giữ ~100 MB rác (ngưỡng mmap động bị đẩy
+   lên 32 MB khi giải phóng buffer file lớn → các mảng lớn nằm trong heap và để lại lỗ). Không dùng
+   `unsafe`/`malloc_trim` được → client đặt `MALLOC_MMAP_THRESHOLD_`/`MALLOC_TRIM_THRESHOLD_`
+   = 256 KB cho tiến trình server trên Linux (không đè giá trị người dùng đã đặt). Windows không cần.
+   Đã thử `MALLOC_ARENA_MAX=1`: giảm RAM tương tự nhưng index chậm gấp đôi → loại.
+16. **Nạp cache**: bảng băm của 3,6 triệu tên được dựng ở thread phụ trong lúc đọc phần còn lại của
+   file cache (≈ −150 ms). Số đo nạp cache dao động 0,5–1,2 s trên VM (page fault của microVM).
+17. **chmod binary server** (chỉ khi thiếu quyền thực thi, trên Linux/macOS): đây là file của chính
+   extension trong thư mục cài đặt, không phải repo → không vi phạm "chỉ ghi vào storageUri" theo
+   nghĩa bảo vệ repo; cần thiết vì vài cách giải nén VSIX làm mất bit thực thi.
+18. **MSRV 1.88** (do `ignore`, `hashbrown 0.17`); nâng hashbrown lên 0.17 để không có hai phiên bản
+   trùng (cargo deny `multiple-versions`).
+19. **Benchmark**: `scripts/bench.py` mô phỏng editor (tối đa 20 tab mở, đóng tab cũ). Kết quả và
+   cấu hình máy ghi trong README.
 
 ## Nhật ký
 - Phase 0–6: khung repo, lexer + neutralizer, extractor tree-sitter, index, cache, scanner,
   indexer song song, LSP server, testdata tự viết, test tích hợp (definition/features/cache/safety).
+- Phase 7: benchmark repo giả 5 000 file/487 MB (7,49 triệu symbol): index 37,6 s, nạp cache
+  0,7–1,2 s, RAM rảnh 281 MB (cold) / 259 MB (warm), definition p95 19 ms, CPU rảnh 0 %.
+  Lần đo đầu (trước tối ưu): RAM rảnh 437 MB, warm 317 MB → giảm Sym 28→20 byte, bỏ file id,
+  bloom cấp phát lại ở thread merge, chỉnh glibc trên Linux.
+- Phase 8: `cargo audit` sạch (58 crate), `cargo deny check` sạch (bỏ license không dùng tới,
+  hết trùng hashbrown); `npm audit` 0 lỗ hổng. Client: restart tối đa 3 lần, rồi cảnh báo nhẹ.
+- Phase 9: README đầy đủ (VN + EN), CHANGELOG; VSIX linux-x64 1,86 MB đóng gói thành công cục bộ;
+  CI GitHub xanh trên ubuntu-latest + windows-latest.
