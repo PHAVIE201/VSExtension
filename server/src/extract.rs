@@ -72,10 +72,17 @@ impl FileSymbols {
     }
 }
 
+/// Most call sites kept per (caller, callee) pair in one function.
+pub const MAX_SITES_PER_CALLEE: u8 = 4;
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub keywords: KeywordSet,
     pub cpp_parser: bool,
+    /// Names of definition-like macros (`TEST`, `TEST_GROUP`, ...).
+    pub def_macros: Vec<Box<[u8]>>,
+    /// Treat any top-level `IDENT(a, b) { ... }` as a definition macro.
+    pub macro_heuristic: bool,
 }
 
 impl Default for ExtractOptions {
@@ -83,7 +90,18 @@ impl Default for ExtractOptions {
         ExtractOptions {
             keywords: KeywordSet::default(),
             cpp_parser: true,
+            def_macros: crate::config::DEFAULT_DEFINITION_MACROS
+                .iter()
+                .map(|m| m.as_bytes().into())
+                .collect(),
+            macro_heuristic: true,
         }
+    }
+}
+
+impl ExtractOptions {
+    pub fn is_def_macro(&self, name: &[u8]) -> bool {
+        self.def_macros.iter().any(|m| &**m == name)
     }
 }
 
@@ -209,7 +227,7 @@ pub fn extract_with(
             keywords: &opts.keywords,
             chunk_size,
         },
-        |_, h, _| {
+        |_, h, _, _| {
             if want_bloom {
                 ids.insert(h);
             }
@@ -269,6 +287,7 @@ pub fn extract_with(
                     out: &mut out,
                     cpp,
                     nest: 0,
+                    opts,
                 };
                 w.top(tree.root_node(), 0, 0);
                 if keep_tree && starts.len() == 1 {
@@ -296,6 +315,7 @@ struct Walker<'a> {
     out: &'a mut FileSymbols,
     cpp: bool,
     nest: usize,
+    opts: &'a ExtractOptions,
 }
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
@@ -369,6 +389,22 @@ impl<'a> Walker<'a> {
         ty: u32,
         full: Node,
     ) -> u32 {
+        let (fs, fe) = (full.start_byte(), full.end_byte());
+        self.emit_span(name, kind, def, container, ty, fs, fe)
+    }
+
+    /// Like `emit`, with the construct given as a byte range of the chunk.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_span(
+        &mut self,
+        name: Node,
+        kind: SymKind,
+        def: bool,
+        container: u32,
+        ty: u32,
+        full_start: usize,
+        full_end: usize,
+    ) -> u32 {
         let text = self.text(name);
         if text.is_empty() || !crate::text::is_ident_start(text[0]) {
             return 0;
@@ -385,8 +421,8 @@ impl<'a> Walker<'a> {
             container,
             ty,
             start: start as u32,
-            full_start: (self.base + full.start_byte()) as u32,
-            full_end: (self.base + full.end_byte()) as u32,
+            full_start: (self.base + full_start) as u32,
+            full_end: (self.base + full_end) as u32,
         });
         name_id
     }
@@ -419,7 +455,18 @@ impl<'a> Walker<'a> {
         let kids: Vec<Node> = named_children(node).collect();
         for (i, child) in kids.iter().copied().enumerate() {
             match child.kind() {
-                "function_definition" => self.function_def(child, container),
+                "function_definition" => {
+                    if container != 0 || !self.macro_function_def(child) {
+                        self.function_def(child, container)
+                    }
+                }
+                "expression_statement" => {
+                    let body = kids
+                        .get(i + 1)
+                        .copied()
+                        .filter(|n| n.kind() == "compound_statement");
+                    self.macro_statement(child, body);
+                }
                 "declaration" | "field_declaration" => self.declaration(child, container),
                 "type_definition" | "alias_declaration" => self.typedef(child, container),
                 "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
@@ -484,8 +531,185 @@ impl<'a> Walker<'a> {
                 Some(s) => self.type_name_any(s),
                 None => container,
             };
-            self.emit(name, SymKind::Function, true, cont, ty, node);
+            let id = self.emit(name, SymKind::Function, true, cont, ty, node);
+            if let Some(body) = node.child_by_field_name("body") {
+                self.calls(body, id);
+            }
         }
+    }
+
+    /// Record the calls `f(...)` (callee is a plain identifier) inside
+    /// `body` as `Call` symbols of `caller`. Calls through pointers or
+    /// fields are ignored.
+    fn calls(&mut self, body: Node, caller: u32) {
+        if caller == 0 {
+            return;
+        }
+        let mut seen: Vec<(u32, u8)> = Vec::new();
+        let mut cur = body.walk();
+        let mut steps = 0usize;
+        'walk: loop {
+            let n = cur.node();
+            steps += 1;
+            if n.kind() == "call_expression" {
+                if let Some(f) = n.child_by_field_name("function") {
+                    if f.kind() == "identifier" {
+                        let callee = self.intern(self.text(f));
+                        let slot = match seen.iter_mut().find(|e| e.0 == callee) {
+                            Some(e) => e,
+                            None => {
+                                seen.push((callee, 0));
+                                let last = seen.len() - 1;
+                                &mut seen[last]
+                            }
+                        };
+                        if slot.1 < MAX_SITES_PER_CALLEE {
+                            slot.1 += 1;
+                            self.emit(f, SymKind::Call, false, caller, 0, f);
+                        }
+                    }
+                }
+            }
+            if steps < 1_000_000 && cur.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cur.node() == body {
+                    break 'walk;
+                }
+                if cur.goto_next_sibling() {
+                    continue 'walk;
+                }
+                if !cur.goto_parent() {
+                    break 'walk;
+                }
+            }
+        }
+    }
+
+    fn is_def_macro_name(&self, name: &[u8]) -> bool {
+        self.opts.is_def_macro(name)
+    }
+
+    /// Emit the identifier arguments of a definition-like macro invocation
+    /// as `MacroDecl` symbols (the last one is the "definition", the others
+    /// are references such as the group of a test). Returns the id of the
+    /// last one.
+    fn macro_args(&mut self, mac: u32, args: &[Node], full_start: usize, full_end: usize) -> u32 {
+        let mut last = 0;
+        for (k, a) in args.iter().enumerate() {
+            let primary = k + 1 == args.len();
+            last = self.emit_span(
+                *a,
+                SymKind::MacroDecl,
+                primary,
+                mac,
+                0,
+                full_start,
+                full_end,
+            );
+        }
+        last
+    }
+
+    /// Top-level `MACRO(a, b);` or `MACRO(a, b) { ... }` (tree-sitter-c sees
+    /// a call statement, optionally followed by a block).
+    fn macro_statement(&mut self, stmt: Node, body: Option<Node>) {
+        let Some(call) = named_children(stmt).next() else {
+            return;
+        };
+        if call.kind() != "call_expression" {
+            return;
+        }
+        let (Some(f), Some(arglist)) = (
+            call.child_by_field_name("function"),
+            call.child_by_field_name("arguments"),
+        ) else {
+            return;
+        };
+        if f.kind() != "identifier" {
+            return;
+        }
+        let all: Vec<Node> = named_children(arglist)
+            .filter(|a| a.kind() != "comment")
+            .collect();
+        let args: Vec<Node> = all
+            .iter()
+            .copied()
+            .filter(|a| a.kind() == "identifier")
+            .collect();
+        if args.is_empty() {
+            return;
+        }
+        let name = self.text(f);
+        let listed = self.is_def_macro_name(name);
+        let heuristic = self.opts.macro_heuristic && body.is_some() && args.len() == all.len();
+        if !listed && !heuristic {
+            return;
+        }
+        let mac = self.intern(name);
+        let end = body.map_or(stmt.end_byte(), |b| b.end_byte());
+        let primary = self.macro_args(mac, &args, stmt.start_byte(), end);
+        if let Some(b) = body {
+            self.calls(b, primary);
+        }
+    }
+
+    /// Definition macros that tree-sitter reads as a function definition:
+    /// `MACRO(a) { ... }` (C: type `MACRO`, parenthesized declarator `a`) and
+    /// `MACRO(a, b) { ... }` (C++: function `MACRO` without return type whose
+    /// parameters are bare type names). Returns false when `node` is not one.
+    fn macro_function_def(&mut self, node: Node) -> bool {
+        let Some(decl) = node.child_by_field_name("declarator") else {
+            return false;
+        };
+        let ty = node.child_by_field_name("type");
+        let (mac, args): (Node, Vec<Node>) = match (ty, decl.kind()) {
+            (Some(t), "parenthesized_declarator") if t.kind() == "type_identifier" => {
+                match named_children(decl).next() {
+                    Some(a) if a.kind() == "identifier" && decl.named_child_count() == 1 => {
+                        (t, vec![a])
+                    }
+                    _ => return false,
+                }
+            }
+            (None, "function_declarator") => {
+                let Some(f) = decl.child_by_field_name("declarator") else {
+                    return false;
+                };
+                let Some(params) = decl.child_by_field_name("parameters") else {
+                    return false;
+                };
+                if f.kind() != "identifier" {
+                    return false;
+                }
+                let mut args = Vec::new();
+                for p in named_children(params) {
+                    let bare = p.kind() == "parameter_declaration"
+                        && p.child_by_field_name("declarator").is_none()
+                        && p.named_child_count() == 1;
+                    match p.child_by_field_name("type") {
+                        Some(t) if bare && t.kind() == "type_identifier" => args.push(t),
+                        _ => return false,
+                    }
+                }
+                if args.is_empty() {
+                    return false;
+                }
+                (f, args)
+            }
+            _ => return false,
+        };
+        let name = self.text(mac);
+        if !self.is_def_macro_name(name) && !self.opts.macro_heuristic {
+            return false;
+        }
+        let mac_id = self.intern(name);
+        let primary = self.macro_args(mac_id, &args, node.start_byte(), node.end_byte());
+        if let Some(b) = node.child_by_field_name("body") {
+            self.calls(b, primary);
+        }
+        true
     }
 
     fn type_name_any(&mut self, n: Node) -> u32 {
@@ -1017,6 +1241,112 @@ pub mod tests {
         assert_eq!(macros, i + 1);
         let last = format!("R{}", i - 1);
         assert_eq!(find(&v, &last, SymKind::Field).3, format!("st_r{}", i - 1));
+    }
+
+    #[test]
+    fn unity_definition_macros() {
+        let src = "TEST_GROUP(CanDrv);\nTEST_SETUP(CanDrv)\n{\n    helper();\n}\nTEST(CanDrv, InitWorks)\n{\n    Can_Init(0);\n    Can_Init(1);\n}\nIGNORE_TEST(CanDrv, Later) { }\nTEST_GROUP_RUNNER(CanDrv)\n{\n    RUN_TEST_CASE(CanDrv, InitWorks);\n}\nMY_DECL(Thing, Other) { run(); }\nNOT_A_DECL(Thing2);\n";
+        let v = syms(src);
+        let md = |n: &str, def: bool, mac: &str| {
+            v.iter()
+                .any(|x| x.0 == n && x.1 == SymKind::MacroDecl && x.2 == def && x.3 == mac)
+        };
+        assert!(md("CanDrv", true, "TEST_GROUP"), "{v:#?}");
+        assert!(md("CanDrv", true, "TEST_SETUP"), "{v:#?}");
+        assert!(md("CanDrv", false, "TEST"), "{v:#?}");
+        assert!(md("InitWorks", true, "TEST"), "{v:#?}");
+        assert!(md("Later", true, "IGNORE_TEST"), "{v:#?}");
+        assert!(md("CanDrv", true, "TEST_GROUP_RUNNER"), "{v:#?}");
+        // Generic heuristic: bare identifiers + body.
+        assert!(md("Other", true, "MY_DECL"), "{v:#?}");
+        assert!(md("Thing", false, "MY_DECL"), "{v:#?}");
+        // No body, not listed: nothing.
+        assert!(!v.iter().any(|x| x.0 == "Thing2"), "{v:#?}");
+        // The macro-parsed-as-function forms do not create functions.
+        assert!(!v.iter().any(|x| x.1 == SymKind::Function), "{v:#?}");
+        // Calls inside the bodies belong to the declared name.
+        let calls: Vec<(&str, &str)> = v
+            .iter()
+            .filter(|x| x.1 == SymKind::Call)
+            .map(|x| (x.0.as_str(), x.3.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("helper", "CanDrv"),
+                ("Can_Init", "InitWorks"),
+                ("Can_Init", "InitWorks"),
+                ("RUN_TEST_CASE", "CanDrv"),
+                ("run", "Other"),
+            ]
+        );
+        if cfg!(feature = "cpp") {
+            let v = syms_lang(src, Lang::Cpp);
+            assert!(
+                v.iter()
+                    .any(|x| x.0 == "InitWorks" && x.1 == SymKind::MacroDecl && x.2),
+                "{v:#?}"
+            );
+            assert!(!v.iter().any(|x| x.0 == "TEST"), "{v:#?}");
+        }
+    }
+
+    #[test]
+    fn macro_options_are_respected() {
+        let src = "MY_DECL(Thing, Other) { }\nTEST(G, Name) { }\n";
+        let run = |opts: ExtractOptions| {
+            let mut buf = src.as_bytes().to_vec();
+            let e = extract(
+                &mut buf,
+                Lang::C,
+                &mut Parsers::new(),
+                &opts,
+                &AtomicBool::new(false),
+                false,
+            );
+            e.symbols
+                .syms
+                .iter()
+                .filter(|s| s.kind == SymKind::MacroDecl)
+                .map(|s| crate::text::lossy(e.symbols.name(s)))
+                .collect::<Vec<_>>()
+        };
+        let off = ExtractOptions {
+            macro_heuristic: false,
+            ..ExtractOptions::default()
+        };
+        assert_eq!(run(off), vec!["G", "Name"]);
+        let none = ExtractOptions {
+            macro_heuristic: false,
+            def_macros: Vec::new(),
+            ..ExtractOptions::default()
+        };
+        assert!(run(none).is_empty());
+    }
+
+    #[test]
+    fn call_sites() {
+        let v = syms(
+            "static int fact(int n) { return n ? n * fact(n - 1) : 1; }\nvoid f(void) { int x = g(1); p->cb(2); (*fp)(3); fp(4); h(g(5)); g(6); g(7); g(8); g(9); }\n",
+        );
+        let calls: Vec<(&str, &str)> = v
+            .iter()
+            .filter(|x| x.1 == SymKind::Call)
+            .map(|x| (x.0.as_str(), x.3.as_str()))
+            .collect();
+        // Recursion; pointer/field calls skipped; at most 4 sites per callee.
+        assert_eq!(
+            calls,
+            vec![
+                ("fact", "fact"),
+                ("g", "f"),
+                ("fp", "f"),
+                ("h", "f"),
+                ("g", "f"),
+                ("g", "f"),
+                ("g", "f"),
+            ]
+        );
     }
 
     #[test]

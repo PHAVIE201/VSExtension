@@ -68,6 +68,9 @@ fn exercise(l: &mut Lsp) {
         "encoding/crlf.c",
         "cpp/widget.cpp",
         "broken/broken.c",
+        "unity/test_can.c",
+        "hover/hover_demo.c",
+        "calls/calls.c",
     ];
     for f in files {
         l.open(f);
@@ -77,9 +80,23 @@ fn exercise(l: &mut Lsp) {
         for line in 0..lines.min(40) {
             for character in [0u32, 4, 9, 15, 22] {
                 let pos = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
-                for m in ["textDocument/definition", "textDocument/declaration"] {
+                for m in [
+                    "textDocument/definition",
+                    "textDocument/declaration",
+                    "textDocument/hover",
+                    "textDocument/prepareCallHierarchy",
+                ] {
                     let r = l.request(m, pos.clone());
                     assert!(r.get("error").is_none(), "{m} {r}");
+                    if m == "textDocument/prepareCallHierarchy" {
+                        if let Some(item) = r.as_array().and_then(|a| a.first()) {
+                            for c in ["callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"]
+                            {
+                                let x = l.request(c, json!({ "item": item }));
+                                assert!(x.get("error").is_none(), "{c} {x}");
+                            }
+                        }
+                    }
                 }
             }
         }

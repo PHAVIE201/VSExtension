@@ -75,7 +75,7 @@ impl Analysis {
                 keywords: &opts.keywords,
                 chunk_size: CHUNK_SIZE,
             },
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         lexer::apply_edits(&mut buf, &scan.edits);
         let li = LineIndex::new(&buf);
@@ -231,6 +231,21 @@ impl Docs {
             }
             d.version = version;
         }
+    }
+
+    /// Documents whose cached analysis matches their current text.
+    pub fn live_docs(&self) -> Vec<crate::calls::LiveDoc> {
+        self.docs
+            .values()
+            .filter_map(|d| {
+                let a = d.analysis.as_ref()?;
+                (a.version == d.version && a.symbols.is_some()).then(|| crate::calls::LiveDoc {
+                    key: d.key.clone(),
+                    uri: d.uri.clone(),
+                    analysis: a.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Analysis of the current version of a document (cached).

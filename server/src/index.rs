@@ -187,6 +187,8 @@ pub struct FileRec {
     pub dir: u32,
     pub deprioritized: bool,
     pub live: bool,
+    /// Number of `Call` symbols in the file's range.
+    pub calls: u32,
 }
 
 #[derive(Default)]
@@ -203,6 +205,8 @@ pub struct Index {
     pub dirs: Interner,
     dead: usize,
     live_files: usize,
+    /// Live `Call` symbols (not counted as symbols in the statistics).
+    live_calls: usize,
     /// Bumped on every change (used to decide when to write the cache).
     pub generation: u64,
 }
@@ -223,6 +227,7 @@ pub struct NewFile<'a> {
 pub struct Stats {
     pub files: usize,
     pub symbols: usize,
+    pub calls: usize,
     pub names: usize,
     pub dead_symbols: usize,
     pub sym_bytes: usize,
@@ -258,6 +263,11 @@ impl Index {
 
     pub fn file_count(&self) -> usize {
         self.live_files
+    }
+
+    /// Live symbols, call sites excluded.
+    pub fn symbol_count(&self) -> usize {
+        (self.syms.len() - self.dead.min(self.syms.len())).saturating_sub(self.live_calls)
     }
 
     /// Id of the file whose range holds symbol `idx` (live or not).
@@ -301,12 +311,17 @@ impl Index {
         out
     }
 
-    /// Whether any live symbol has this name id.
+    /// Whether any live symbol (call sites excepted) has this name id.
     pub fn name_has_live(&self, id: u32) -> bool {
         let mut cur = self.heads.get(id as usize).copied().unwrap_or(NONE);
         let mut guard = 0usize;
         while cur != NONE && guard <= self.syms.len() {
-            if self.is_live(cur) {
+            if self
+                .syms
+                .get(cur)
+                .is_some_and(|s| s.kind() != SymKind::Call)
+                && self.is_live(cur)
+            {
                 return true;
             }
             cur = self.syms.get(cur).map_or(NONE, |s| s.next);
@@ -339,6 +354,7 @@ impl Index {
                 let old = &mut self.files[id as usize];
                 if old.live {
                     self.dead += old.sym_len as usize;
+                    self.live_calls -= old.calls as usize;
                 } else {
                     self.live_files += 1;
                 }
@@ -357,6 +373,7 @@ impl Index {
                     dir,
                     deprioritized: false,
                     live: false,
+                    calls: 0,
                 });
                 self.by_key.insert(f.key.to_string(), id);
                 self.live_files += 1;
@@ -385,12 +402,14 @@ impl Index {
             Some(*slot)
         };
         let start = self.syms.len() as u32;
+        let mut calls = 0u32;
         for s in &f.symbols.syms {
             let Some(name) = gid(&mut self.names, s.name) else {
                 continue;
             };
             let container = gid(&mut self.names, s.container).unwrap_or(0);
             let ty = gid(&mut self.names, s.ty).unwrap_or(0);
+            calls += (s.kind == SymKind::Call) as u32;
             self.syms
                 .push(Sym::new(name, s.line, s.col, s.kind, s.def, container, ty));
         }
@@ -420,6 +439,8 @@ impl Index {
         rec.dir = dir;
         rec.deprioritized = f.deprioritized;
         rec.live = true;
+        rec.calls = calls;
+        self.live_calls += calls as usize;
         self.generation += 1;
         id
     }
@@ -432,9 +453,11 @@ impl Index {
         if rec.live {
             self.dead += rec.sym_len as usize;
             self.live_files -= 1;
+            self.live_calls -= rec.calls as usize;
         }
         rec.live = false;
         rec.sym_len = 0;
+        rec.calls = 0;
         rec.bloom = Bloom::default();
         self.generation += 1;
         true
@@ -531,8 +554,10 @@ impl Index {
         syms: SymStore,
         files: Vec<FileRec>,
     ) -> Option<Index> {
+        let mut files = files;
         let mut by_key = HashMap::with_capacity(files.len());
         let mut live_files = 0;
+        let mut live_calls = 0usize;
         let mut covered = 0usize;
         let mut ranges = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
@@ -549,6 +574,16 @@ impl Index {
             }
         }
         ranges.sort_unstable();
+        for f in files.iter_mut() {
+            f.calls = if f.live {
+                syms.range(f.sym_start, f.sym_len)
+                    .filter(|s| s.kind() == SymKind::Call)
+                    .count() as u32
+            } else {
+                0
+            };
+            live_calls += f.calls as usize;
+        }
         // Live ranges must not overlap.
         if ranges
             .windows(2)
@@ -565,6 +600,7 @@ impl Index {
             by_key,
             ranges,
             live_files,
+            live_calls,
             heads: Vec::new(),
             generation: 0,
         };
@@ -595,7 +631,9 @@ impl Index {
             .sum();
         Stats {
             files: self.live_files,
-            symbols: self.syms.len() - self.dead.min(self.syms.len()),
+            symbols: (self.syms.len() - self.dead.min(self.syms.len()))
+                .saturating_sub(self.live_calls),
+            calls: self.live_calls,
             names: self.names.len(),
             dead_symbols: self.dead,
             heap_bytes: self.syms.heap_bytes()

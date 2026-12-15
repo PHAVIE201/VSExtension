@@ -31,6 +31,8 @@ fn detail(k: SymKind) -> &'static str {
         SymKind::Field => "field",
         SymKind::Class => "class",
         SymKind::Namespace => "namespace",
+        SymKind::MacroDecl => "macro-declared",
+        SymKind::Call => "call",
     }
 }
 
@@ -51,7 +53,11 @@ pub fn document_symbols(an: &Analysis, ix: &Index, doc_key: Option<&str>) -> Vec
     };
     let mut out = Vec::new();
     for s in ix.syms.range(f.sym_start, f.sym_len) {
-        if matches!(s.kind(), SymKind::Field | SymKind::EnumConst) {
+        if matches!(
+            s.kind(),
+            SymKind::Field | SymKind::EnumConst | SymKind::Call
+        ) || (s.kind() == SymKind::MacroDecl && !s.def())
+        {
             continue;
         }
         let name = ix.name_str(s.name());
@@ -78,7 +84,14 @@ pub fn document_symbols(an: &Analysis, ix: &Index, doc_key: Option<&str>) -> Vec
 
 #[allow(deprecated)]
 fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
-    let mut order: Vec<usize> = (0..fs.syms.len()).collect();
+    // Call sites and the secondary arguments of definition macros (the
+    // group in `TEST(Group, Name)`) are not part of the outline.
+    let mut order: Vec<usize> = (0..fs.syms.len())
+        .filter(|&i| {
+            let s = &fs.syms[i];
+            s.kind != SymKind::Call && (s.kind != SymKind::MacroDecl || s.def)
+        })
+        .collect();
     order.sort_by_key(|&i| {
         (
             fs.syms[i].full_start,
@@ -127,7 +140,11 @@ fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
         let item = Item {
             sym: DocumentSymbol {
                 name: lossy(name),
-                detail: Some(detail(s.kind).into()),
+                detail: Some(if s.kind == SymKind::MacroDecl {
+                    lossy(fs.strings.resolve(s.container))
+                } else {
+                    detail(s.kind).into()
+                }),
                 kind: s.kind.lsp(),
                 tags: None,
                 deprecated: None,
@@ -237,7 +254,7 @@ pub fn workspace_symbols(
         };
         for &i in &syms {
             let Some(s) = ix.syms.get(i) else { continue };
-            if !s.def() && has_def(s.kind()) {
+            if s.kind() == SymKind::Call || !s.def() && has_def(s.kind()) {
                 continue; // prototypes/externs only when there is no definition
             }
             let Some(f) = ix.file_of(i) else { continue };
@@ -289,7 +306,7 @@ pub fn occurrences(
             keywords,
             chunk_size: 0,
         },
-        |id, ih, start| {
+        |id, ih, start, _| {
             if ih == h && id == name && range.as_ref().is_none_or(|r| r.contains(&start)) {
                 hits.push(start);
             }
@@ -300,6 +317,27 @@ pub fn occurrences(
     }
     let li = LineIndex::new(text);
     hits.into_iter().map(|s| li.position(text, s)).collect()
+}
+
+/// Whether `path` may be read: a regular file (not a symlink), not larger
+/// than `max`, whose real path is inside one of the (canonical) `roots`.
+/// Checked right before every read: the file may have changed since it was
+/// indexed.
+pub fn file_readable(path: &Path, roots: &[String], max: u64) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() && m.len() <= max => {}
+        _ => return false,
+    }
+    crate::indexer::canonical_key(path)
+        .is_some_and(|k| roots.iter().any(|r| crate::uri::is_within_native(&k, r)))
+}
+
+/// Canonical keys of the workspace folders.
+pub fn canonical_roots(roots: &[std::path::PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .filter_map(|r| crate::indexer::canonical_key(r))
+        .collect()
 }
 
 /// Input for a references search, prepared on the main thread.
@@ -374,17 +412,14 @@ pub fn references(
             ix.lookup(&job.name)
                 .into_iter()
                 .filter_map(|i| Some((ix.syms.get(i)?, ix.file_of(i)?)))
+                .filter(|(s, _)| s.kind() != SymKind::Call)
                 .map(|(s, f)| (f.key.clone(), s.line(), s.col()))
                 .collect()
         };
         (files, decls)
     };
     files.sort();
-    let roots: Vec<String> = job
-        .roots
-        .iter()
-        .filter_map(|r| crate::indexer::canonical_key(r))
-        .collect();
+    let roots = canonical_roots(&job.roots);
     if !job.include_declaration {
         if let Some(k) = &job.current_key {
             out.retain(|l| {
@@ -401,15 +436,7 @@ pub fn references(
         let (bytes, uri): (&[u8], String) = match open {
             Some((_, uri, t)) => (t.as_bytes(), uri.clone()),
             None => {
-                // Never follow a symlink, never read outside the workspace
-                // (the file may have changed since it was indexed).
-                match std::fs::symlink_metadata(&path) {
-                    Ok(m) if m.file_type().is_file() && m.len() <= max_file_size => {}
-                    _ => continue,
-                }
-                let inside = crate::indexer::canonical_key(Path::new(&path))
-                    .is_some_and(|k| roots.iter().any(|r| crate::uri::is_within_native(&k, r)));
-                if !inside {
+                if !file_readable(Path::new(&path), &roots, max_file_size) {
                     continue;
                 }
                 owned = match std::fs::read(&path) {
@@ -433,9 +460,266 @@ pub fn references(
     out
 }
 
+/// C/C++ keywords and directive names: never looked up by the fallback.
+const KEYWORDS: &[&str] = &[
+    "alignas",
+    "alignof",
+    "asm",
+    "auto",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "const_cast",
+    "continue",
+    "decltype",
+    "default",
+    "define",
+    "defined",
+    "delete",
+    "do",
+    "double",
+    "dynamic_cast",
+    "elif",
+    "else",
+    "endif",
+    "enum",
+    "error",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "ifdef",
+    "ifndef",
+    "include",
+    "inline",
+    "int",
+    "long",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "nullptr",
+    "operator",
+    "pragma",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "reinterpret_cast",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_assert",
+    "static_cast",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
+    "undef",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "_Bool",
+    "_Complex",
+    "_Static_assert",
+    "_Alignas",
+    "_Alignof",
+    "_Noreturn",
+    "_Thread_local",
+    "_Generic",
+    "_Atomic",
+];
+
+pub fn is_keyword(name: &[u8]) -> bool {
+    KEYWORDS.iter().any(|k| k.as_bytes() == name)
+}
+
+/// Fallback when Go to Definition finds nothing: top-level occurrences of
+/// the name (brace depth 0), lines that start with a definition macro first.
+pub struct FallbackJob {
+    pub name: Vec<u8>,
+    /// (uri, text) of the open document, searched first.
+    pub current: Option<(String, std::sync::Arc<String>)>,
+    pub current_key: Option<String>,
+    pub current_dir: Option<String>,
+    pub open: Vec<(String, String, std::sync::Arc<String>)>,
+    pub roots: Vec<std::path::PathBuf>,
+    pub def_macros: Vec<Box<[u8]>>,
+}
+
+pub const FALLBACK_MAX_RESULTS: usize = 20;
+/// Work limits of one fallback search.
+const FALLBACK_MAX_FILES: usize = 400;
+const FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Top-level occurrences of `name` in `text`: (line, column, class) where
+/// class 0 = the line starts with a definition macro, 1 = other code,
+/// 2 = preprocessor line.
+fn top_level_hits(
+    text: &[u8],
+    name: &[u8],
+    keywords: &KeywordSet,
+    def_macros: &[Box<[u8]>],
+) -> Vec<(u32, u32, u8)> {
+    let h = hash_bytes(name);
+    let mut hits = Vec::new();
+    lexer::scan(
+        text,
+        &ScanOptions {
+            keywords,
+            chunk_size: 0,
+        },
+        |id, ih, start, depth| {
+            if depth == 0 && ih == h && id == name {
+                hits.push(start);
+            }
+        },
+    );
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let li = LineIndex::new(text);
+    hits.into_iter()
+        .map(|s| {
+            let (l, c) = li.position(text, s);
+            let ls = li.line_start(l as usize);
+            let line = &text[ls..li.line_end(text, l as usize)];
+            let t = line.trim_ascii_start();
+            let first: &[u8] = &t[..t
+                .iter()
+                .position(|&b| !crate::text::is_ident_char(b))
+                .unwrap_or(t.len())];
+            let class = if t.starts_with(b"#") {
+                2
+            } else if def_macros.iter().any(|m| &**m == first) {
+                0
+            } else {
+                1
+            };
+            (l, c, class)
+        })
+        .collect()
+}
+
+pub fn fallback_definitions(
+    job: FallbackJob,
+    ix_lock: &std::sync::RwLock<Index>,
+    keywords: &KeywordSet,
+    max_file_size: u64,
+    cancel: &AtomicBool,
+) -> Vec<Location> {
+    let name = &job.name;
+    if name.is_empty() || !crate::text::is_ident_start(name[0]) || is_keyword(name) {
+        return Vec::new();
+    }
+    let started = std::time::Instant::now();
+    let len = utf16_len(name) as u32;
+    // (class, file order, line, col, uri)
+    let mut found: Vec<(u8, usize, u32, u32, String)> = Vec::new();
+    if let Some((uri, text)) = &job.current {
+        for (l, c, k) in top_level_hits(text.as_bytes(), name, keywords, &job.def_macros) {
+            found.push((k, 0, l, c, uri.clone()));
+        }
+    }
+    let h = hash_bytes(name);
+    let mut files: Vec<(bool, bool, String, String)> = {
+        let ix = match ix_lock.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let dir_id = job
+            .current_dir
+            .as_deref()
+            .and_then(|d| ix.dirs.get(d.as_bytes()));
+        ix.live_files()
+            .filter(|(_, f)| {
+                Some(f.key.as_str()) != job.current_key.as_deref() && f.bloom.may_contain(h)
+            })
+            .map(|(_, f)| {
+                (
+                    Some(f.dir) != dir_id,
+                    f.deprioritized,
+                    f.path.clone(),
+                    f.key.clone(),
+                )
+            })
+            .collect()
+    };
+    files.sort();
+    let roots = canonical_roots(&job.roots);
+    for (order, (_, _, path, key)) in files.into_iter().enumerate() {
+        let best_found = found.iter().filter(|f| f.0 == 0).count();
+        if best_found >= FALLBACK_MAX_RESULTS
+            || order >= FALLBACK_MAX_FILES
+            || started.elapsed() > FALLBACK_BUDGET
+            || cancel.load(Ordering::Relaxed)
+        {
+            break;
+        }
+        let owned;
+        let (bytes, uri): (&[u8], String) = match job.open.iter().find(|o| o.0 == key) {
+            Some((_, uri, t)) => (t.as_bytes(), uri.clone()),
+            None => {
+                if !file_readable(Path::new(&path), &roots, max_file_size) {
+                    continue;
+                }
+                owned = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                (&owned[..], path_to_uri(Path::new(&path)))
+            }
+        };
+        for (l, c, k) in top_level_hits(bytes, name, keywords, &job.def_macros) {
+            found.push((k, order + 1, l, c, uri.clone()));
+        }
+    }
+    found.sort_by_key(|a| (a.0, a.1, a.2, a.3));
+    found
+        .into_iter()
+        .take(FALLBACK_MAX_RESULTS)
+        .filter_map(|(_, _, l, c, uri)| loc(&uri, l, c, len))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_hits_are_top_level_and_classified() {
+        let kw = KeywordSet::default();
+        let m: Vec<Box<[u8]>> = vec![b"DECLARE_IT"[..].into()];
+        let t = b"DECLARE_IT(Foo);\nint x = Foo;\nvoid f(void) { Foo(); }\n#ifdef Foo\n#endif\n";
+        assert_eq!(
+            top_level_hits(t, b"Foo", &kw, &m),
+            vec![(0, 11, 0), (1, 8, 1), (3, 7, 2)]
+        );
+        assert!(is_keyword(b"return") && !is_keyword(b"Foo"));
+    }
 
     #[test]
     fn scoring() {

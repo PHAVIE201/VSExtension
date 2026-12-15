@@ -18,7 +18,7 @@ use crate::index::{FileRec, Index, Sym};
 use crate::symbols::{Bloom, Interner};
 
 const MAGIC: &[u8; 8] = b"CNAVLITE";
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// Serialized symbol: `Sym::raw` (4 words).
 const SYM_BYTES: usize = 16;
 pub const CACHE_FILE: &str = "c-nav-lite.index";
@@ -309,6 +309,7 @@ fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
             dir,
             deprioritized,
             live: true,
+            calls: 0,
         });
     }
     let nsyms = r.len(SYM_BYTES as u64)?;

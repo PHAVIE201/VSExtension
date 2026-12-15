@@ -34,6 +34,18 @@ impl Default for WsConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct Toggle {
+    pub enable: bool,
+}
+
+impl Default for Toggle {
+    fn default() -> Self {
+        Toggle { enable: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Config {
     /// Extension workspace storage directory (the only place we write to).
     pub storage_path: Option<String>,
@@ -48,12 +60,31 @@ pub struct Config {
     pub log_level: String,
     pub cpp_parser: bool,
     pub extra_keywords: Vec<String>,
+    /// Macros whose top-level invocations declare their identifier
+    /// arguments (`TEST(Group, Name)`).
+    pub definition_macros: Vec<String>,
+    /// Also treat any top-level `IDENT(a, b) { ... }` that way.
+    pub macro_heuristic: bool,
+    /// When nothing is found, offer top-level occurrences of the name.
+    pub definition_fallback: bool,
+    pub hover: Toggle,
+    pub call_hierarchy: Toggle,
 }
 
 pub const DEFAULT_EXTENSIONS: &[&str] = &["c", "h", "cpp", "hpp", "cc", "hh", "inc"];
 pub const DEFAULT_DEPRIORITIZE: &[&str] =
     &["test", "tests", "sample", "samples", "example", "examples"];
 pub const DEFINITION_MAX_RESULTS: usize = 50;
+pub const DEFAULT_DEFINITION_MACROS: &[&str] = &[
+    "TEST",
+    "IGNORE_TEST",
+    "TEST_GROUP",
+    "TEST_SETUP",
+    "TEST_TEAR_DOWN",
+    "TEST_GROUP_RUNNER",
+    "TEST_F",
+    "TEST_P",
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -69,6 +100,14 @@ impl Default for Config {
             log_level: "error".into(),
             cpp_parser: true,
             extra_keywords: Vec::new(),
+            definition_macros: DEFAULT_DEFINITION_MACROS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            macro_heuristic: true,
+            definition_fallback: true,
+            hover: Toggle::default(),
+            call_hierarchy: Toggle::default(),
         }
     }
 }
@@ -123,6 +162,20 @@ impl Config {
             .collect();
         self.exclude.retain(|g| !g.trim().is_empty());
         self.extra_keywords.retain(|k| !k.trim().is_empty());
+        let mut macros: Vec<String> = self
+            .definition_macros
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| {
+                let b = m.as_bytes();
+                !b.is_empty()
+                    && crate::text::is_ident_start(b[0])
+                    && b.iter().all(|&c| crate::text::is_ident_char(c))
+            })
+            .collect();
+        macros.sort();
+        macros.dedup();
+        self.definition_macros = macros;
     }
 
     pub fn max_file_size(&self) -> u64 {
@@ -153,8 +206,13 @@ impl Config {
         for e in &self.extra_keywords {
             put(e);
         }
+        put("|");
+        for e in &self.definition_macros {
+            put(e);
+        }
         put(&format!(
-            "|{}|{}|{}",
+            "|{}|{}|{}|{}",
+            self.macro_heuristic,
             self.max_file_size(),
             self.cpp_parser,
             cfg!(feature = "cpp")
@@ -188,6 +246,18 @@ mod tests {
         assert_eq!(c.references.max_results, 10);
         assert_eq!(c.workspace_symbol.max_results, 5);
         assert_eq!(c.deprioritize_folders, vec!["test"]);
+        assert_eq!(c.definition_macros.len(), DEFAULT_DEFINITION_MACROS.len());
+        assert!(c.hover.enable && c.call_hierarchy.enable && c.definition_fallback);
+        let c = Config::from_json(Some(serde_json::json!({
+            "definitionMacros": ["MY_TEST", " ", "bad name", "MY_TEST"],
+            "macroHeuristic": false,
+            "definitionFallback": false,
+            "hover": { "enable": false },
+            "callHierarchy": { "enable": false }
+        })));
+        assert_eq!(c.definition_macros, vec!["MY_TEST"]);
+        assert!(!c.macro_heuristic && !c.definition_fallback);
+        assert!(!c.hover.enable && !c.call_hierarchy.enable);
     }
 
     #[test]
@@ -206,6 +276,15 @@ mod tests {
         assert_eq!(a.fingerprint(), b.fingerprint());
         b.exclude.push("**/gen/**".into());
         assert_ne!(a.fingerprint(), b.fingerprint());
+        let mut d = a.clone();
+        d.macro_heuristic = false;
+        assert_ne!(a.fingerprint(), d.fingerprint());
+        let mut e = a.clone();
+        e.definition_macros.pop();
+        assert_ne!(a.fingerprint(), e.fingerprint());
+        let mut h = a.clone();
+        h.hover.enable = false;
+        assert_eq!(a.fingerprint(), h.fingerprint());
         // Bad JSON falls back to defaults.
         let c = Config::from_json(Some(serde_json::json!({"threads": "many"})));
         assert_eq!(c.file_extensions.len(), DEFAULT_EXTENSIONS.len());
