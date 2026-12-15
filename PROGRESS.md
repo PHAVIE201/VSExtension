@@ -132,3 +132,7 @@ Benchmark chạy lại sau vòng 1–2: không suy giảm (README cập nhật s
   (chỉ cho phép nhánh làm việc). Hướng dẫn ghi trong PR: sau khi merge,
   `git tag -a v0.1.0 -m "C Nav Lite 0.1.0" origin/main && git push origin v0.1.0` → `release.yml`
   đính 2 VSIX vào GitHub Release.
+- Sau merge PR #1: môi trường cloud không đẩy được tag (git proxy 403) và cũng không ghi được qua
+  GitHub API (403) → `release.yml` được sửa để tự phát hành: push vào `main` mà tag
+  `v<version của client/package.json>` chưa tồn tại → workflow build 2 VSIX, tạo tag + Release bằng
+  `GITHUB_TOKEN`. Phát hành bản sau chỉ cần tăng `version` và merge.

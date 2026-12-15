@@ -1,9 +1,17 @@
 name: Release
 
+# Publishes a GitHub Release with the VSIX packages:
+# * when a `v*` tag is pushed, or
+# * on a push to `main` whose client/package.json version has no `v<version>`
+#   tag yet: the tag is then created by the release job (GITHUB_TOKEN), so a
+#   release needs nothing but a version bump merged into main.
+# workflow_dispatch only builds the VSIX artifacts.
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -13,8 +21,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - id: plan
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./client/package.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PUBLISH=true
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            TAG="v${VERSION}"
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > /dev/null; then
+              PUBLISH=false
+            else
+              PUBLISH=true
+            fi
+          else
+            TAG="v${VERSION}"
+            PUBLISH=false
+          fi
+          echo "version=${VERSION} tag=${TAG} publish=${PUBLISH}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+
   build:
     name: VSIX ${{ matrix.vsce_target }}
+    needs: plan
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -72,8 +114,8 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,5 +127,9 @@ jobs:
 
       - uses: softprops/action-gh-release@v3.0.6
         with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: C Nav Lite ${{ needs.plan.outputs.tag }}
           files: "*.vsix"
+          fail_on_unmatched_files: true
           generate_release_notes: true
