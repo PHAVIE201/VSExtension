@@ -1,0 +1,11 @@
+/server/target/
+/client/node_modules/
+/client/out/
+/client/bin/
+*.vsix
+/bench-out/
+/scripts/__pycache__/
+# copied from the repository root at packaging time
+/client/README.md
+/client/CHANGELOG.md
+/client/LICENSE

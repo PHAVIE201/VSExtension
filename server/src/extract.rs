@@ -1,0 +1,1039 @@
+//! Symbol extraction: tree-sitter for declarations, the lexer for macros.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use tree_sitter::{Node, ParseOptions, Parser, Tree};
+
+use crate::hash::BuildIdHasher;
+use crate::lexer::{self, KeywordSet, ScanOptions};
+use crate::symbols::{Bloom, Interner, SymKind};
+use crate::text::LineIndex;
+
+/// Files larger than this are parsed in top-level chunks.
+pub const CHUNK_THRESHOLD: usize = 2 * 1024 * 1024;
+/// Target chunk size for huge files.
+pub const CHUNK_SIZE: usize = 512 * 1024;
+/// A single tree-sitter parse may not take longer than this.
+const PARSE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DEPTH: usize = 256;
+/// Limit on nested struct/union/enum bodies (they recurse through several
+/// functions and restart `depth`): a stack overflow cannot be caught.
+const MAX_NEST: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    C,
+    Cpp,
+}
+
+pub fn lang_for_path(path: &str) -> Lang {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "ipp" | "tpp" | "inl" => {
+            Lang::Cpp
+        }
+        _ => Lang::C,
+    }
+}
+
+/// A symbol found in one file. Strings are ids in the file's own interner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSym {
+    pub name: u32,
+    pub kind: SymKind,
+    pub def: bool,
+    pub line: u32,
+    pub col: u32,
+    /// Struct/union/class/enum that contains a field / enum constant /
+    /// method (0 = none).
+    pub container: u32,
+    /// Type name of a variable / field / typedef / function return value or
+    /// a macro's type hint (0 = unknown).
+    pub ty: u32,
+    /// Byte offset of the name and of the whole construct.
+    pub start: u32,
+    pub full_start: u32,
+    pub full_end: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct FileSymbols {
+    pub strings: Interner,
+    pub syms: Vec<RawSym>,
+}
+
+impl FileSymbols {
+    pub fn name(&self, s: &RawSym) -> &[u8] {
+        self.strings.resolve(s.name)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    pub keywords: KeywordSet,
+    pub cpp_parser: bool,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        ExtractOptions {
+            keywords: KeywordSet::default(),
+            cpp_parser: true,
+        }
+    }
+}
+
+/// tree-sitter parsers, one set per thread.
+pub struct Parsers {
+    c: Parser,
+    #[cfg(feature = "cpp")]
+    cpp: Option<Parser>,
+}
+
+impl Default for Parsers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Parsers {
+    pub fn new() -> Self {
+        let mut c = Parser::new();
+        // A grammar/ABI mismatch is a build problem; there is nothing to
+        // recover at runtime, parsing then simply yields no tree.
+        let _ = c.set_language(&tree_sitter_c::LANGUAGE.into());
+        Parsers {
+            c,
+            #[cfg(feature = "cpp")]
+            cpp: None,
+        }
+    }
+
+    fn get(&mut self, lang: Lang, opts: &ExtractOptions) -> (&mut Parser, bool) {
+        #[cfg(feature = "cpp")]
+        if lang == Lang::Cpp && opts.cpp_parser {
+            let p = self.cpp.get_or_insert_with(|| {
+                let mut p = Parser::new();
+                let _ = p.set_language(&tree_sitter_cpp::LANGUAGE.into());
+                p
+            });
+            return (p, true);
+        }
+        let _ = (lang, opts);
+        (&mut self.c, false)
+    }
+
+    /// Parse `text` (already neutralized). `None` on timeout/cancel.
+    pub fn parse(
+        &mut self,
+        text: &[u8],
+        lang: Lang,
+        opts: &ExtractOptions,
+        cancel: &AtomicBool,
+    ) -> Option<(Tree, bool)> {
+        let (p, cpp) = self.get(lang, opts);
+        let started = Instant::now();
+        let mut progress = |_: &tree_sitter::ParseState| -> bool {
+            cancel.load(Ordering::Relaxed) || started.elapsed() > PARSE_TIMEOUT
+        };
+        let len = text.len();
+        let mut input = |i: usize, _| -> &[u8] {
+            if i < len {
+                &text[i..]
+            } else {
+                &[]
+            }
+        };
+        let tree = p.parse_with_options(
+            &mut input,
+            None,
+            Some(ParseOptions::new().progress_callback(&mut progress)),
+        );
+        p.reset();
+        tree.map(|t| (t, cpp))
+    }
+}
+
+/// Result of extracting one file.
+pub struct Extracted {
+    pub symbols: FileSymbols,
+    pub bloom: Bloom,
+    /// Syntax tree of the whole file (only when requested and the file was
+    /// parsed in one piece).
+    pub tree: Option<Tree>,
+    /// Chunk start offsets (empty unless the file was chunked).
+    pub boundaries: Vec<usize>,
+    /// `#include` path ranges.
+    pub includes: Vec<std::ops::Range<usize>>,
+    /// Some chunk could not be parsed (timeout / cancel): only macros and
+    /// the other chunks are present.
+    pub incomplete: bool,
+}
+
+/// Neutralize `buf` in place and extract its symbols.
+pub fn extract(
+    buf: &mut [u8],
+    lang: Lang,
+    parsers: &mut Parsers,
+    opts: &ExtractOptions,
+    cancel: &AtomicBool,
+    want_bloom: bool,
+) -> Extracted {
+    extract_with(buf, lang, parsers, opts, cancel, want_bloom, false)
+}
+
+/// Like [`extract`], optionally keeping the syntax tree.
+pub fn extract_with(
+    buf: &mut [u8],
+    lang: Lang,
+    parsers: &mut Parsers,
+    opts: &ExtractOptions,
+    cancel: &AtomicBool,
+    want_bloom: bool,
+    keep_tree: bool,
+) -> Extracted {
+    let chunk_size = if buf.len() > CHUNK_THRESHOLD {
+        CHUNK_SIZE
+    } else {
+        0
+    };
+    let mut ids: hashbrown::HashSet<u64, BuildIdHasher> =
+        hashbrown::HashSet::with_hasher(BuildIdHasher);
+    let scan = lexer::scan(
+        buf,
+        &ScanOptions {
+            keywords: &opts.keywords,
+            chunk_size,
+        },
+        |_, h, _| {
+            if want_bloom {
+                ids.insert(h);
+            }
+        },
+    );
+    let bloom = Bloom::from_hashes(ids.iter());
+    drop(ids);
+    let li = LineIndex::new(buf);
+    let mut out = FileSymbols::default();
+
+    for m in &scan.macros {
+        let name = out.strings.intern(&buf[m.name.clone()]);
+        let ty =
+            m.ty.clone()
+                .map(|r| out.strings.intern(&buf[r]))
+                .unwrap_or(0);
+        let (line, col) = li.position(buf, m.name.start);
+        let line_end = li.line_end(buf, line as usize);
+        out.syms.push(RawSym {
+            name,
+            kind: if m.function_like {
+                SymKind::MacroFn
+            } else {
+                SymKind::Macro
+            },
+            def: true,
+            line,
+            col,
+            container: 0,
+            ty,
+            start: m.name.start as u32,
+            full_start: li.line_start(line as usize) as u32,
+            full_end: line_end as u32,
+        });
+    }
+
+    lexer::apply_edits(buf, &scan.edits);
+
+    let mut incomplete = false;
+    let mut kept = None;
+    let mut starts = vec![0usize];
+    starts.extend(scan.boundaries.iter().copied());
+    for (k, &s) in starts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            incomplete = true;
+            break;
+        }
+        let e = starts.get(k + 1).copied().unwrap_or(buf.len());
+        let chunk = &buf[s..e];
+        match parsers.parse(chunk, lang, opts, cancel) {
+            Some((tree, cpp)) => {
+                let mut w = Walker {
+                    src: chunk,
+                    base: s,
+                    full: buf,
+                    li: &li,
+                    out: &mut out,
+                    cpp,
+                    nest: 0,
+                };
+                w.top(tree.root_node(), 0, 0);
+                if keep_tree && starts.len() == 1 {
+                    kept = Some(tree);
+                }
+            }
+            None => incomplete = true,
+        }
+    }
+    Extracted {
+        symbols: out,
+        bloom,
+        incomplete,
+        tree: kept,
+        boundaries: scan.boundaries,
+        includes: scan.includes,
+    }
+}
+
+struct Walker<'a> {
+    src: &'a [u8],
+    base: usize,
+    full: &'a [u8],
+    li: &'a LineIndex,
+    out: &'a mut FileSymbols,
+    cpp: bool,
+    nest: usize,
+}
+
+fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+}
+
+fn fields<'t>(n: Node<'t>, field: &'static str) -> Vec<Node<'t>> {
+    let mut c = n.walk();
+    n.children_by_field_name(field, &mut c).collect()
+}
+
+/// The identifier a declarator declares, and whether it declares a function.
+pub fn declarator_name(mut n: Node) -> Option<(Node, bool, Option<Node>)> {
+    let mut is_fn = false;
+    let mut scope = None;
+    for _ in 0..64 {
+        match n.kind() {
+            "identifier" | "field_identifier" | "type_identifier" | "primitive_type" => {
+                return Some((n, is_fn, scope));
+            }
+            "function_declarator" => {
+                let inner = n.child_by_field_name("declarator")?;
+                if inner.kind() == "parenthesized_declarator" {
+                    // `void (*fp)(int)`: a pointer, not a function.
+                    is_fn = false;
+                } else if !is_fn {
+                    is_fn = true;
+                }
+                n = inner;
+            }
+            "qualified_identifier" => {
+                scope = n.child_by_field_name("scope");
+                n = n.child_by_field_name("name")?;
+            }
+            "template_function" | "template_type" => n = n.child_by_field_name("name")?,
+            "pointer_declarator"
+            | "array_declarator"
+            | "init_declarator"
+            | "attributed_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator" => {
+                n = match n.child_by_field_name("declarator") {
+                    Some(d) => d,
+                    None => named_children(n).find(|c| {
+                        c.kind().contains("declarator") || c.kind().ends_with("identifier")
+                    })?,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+impl<'a> Walker<'a> {
+    fn text(&self, n: Node) -> &'a [u8] {
+        let r = n.byte_range();
+        &self.src[r.start.min(self.src.len())..r.end.min(self.src.len())]
+    }
+
+    fn intern(&mut self, b: &[u8]) -> u32 {
+        self.out.strings.intern(b)
+    }
+
+    fn emit(
+        &mut self,
+        name: Node,
+        kind: SymKind,
+        def: bool,
+        container: u32,
+        ty: u32,
+        full: Node,
+    ) -> u32 {
+        let text = self.text(name);
+        if text.is_empty() || !crate::text::is_ident_start(text[0]) {
+            return 0;
+        }
+        let name_id = self.intern(text);
+        let start = self.base + name.start_byte();
+        let (line, col) = self.li.position(self.full, start);
+        self.out.syms.push(RawSym {
+            name: name_id,
+            kind,
+            def,
+            line,
+            col,
+            container,
+            ty,
+            start: start as u32,
+            full_start: (self.base + full.start_byte()) as u32,
+            full_end: (self.base + full.end_byte()) as u32,
+        });
+        name_id
+    }
+
+    /// Name of a type node (struct tag, typedef name, ...), interned.
+    fn type_name(&mut self, t: Node) -> u32 {
+        match t.kind() {
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+                match t.child_by_field_name("name") {
+                    Some(n) => self.type_name(n),
+                    None => 0,
+                }
+            }
+            "type_identifier" => {
+                let b = self.text(t);
+                self.intern(b)
+            }
+            "qualified_identifier" | "template_type" => match t.child_by_field_name("name") {
+                Some(n) => self.type_name(n),
+                None => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    fn top(&mut self, node: Node, container: u32, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let kids: Vec<Node> = named_children(node).collect();
+        for (i, child) in kids.iter().copied().enumerate() {
+            match child.kind() {
+                "function_definition" => self.function_def(child, container),
+                "declaration" | "field_declaration" => self.declaration(child, container),
+                "type_definition" | "alias_declaration" => self.typedef(child, container),
+                "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+                    self.type_spec(child, None, container, true);
+                }
+                "namespace_definition" => {
+                    let ns = match child.child_by_field_name("name") {
+                        Some(n)
+                            if n.kind() == "namespace_identifier" || n.kind() == "identifier" =>
+                        {
+                            self.emit(n, SymKind::Namespace, true, 0, 0, child)
+                        }
+                        _ => 0,
+                    };
+                    let _ = ns;
+                    if let Some(b) = child.child_by_field_name("body") {
+                        self.top(b, container, depth + 1);
+                    }
+                }
+                "function_declarator" if node.kind() == "ERROR" => {
+                    // Broken function header: still record the function.
+                    let def = kids
+                        .get(i + 1)
+                        .is_some_and(|n| n.kind() == "compound_statement");
+                    if let Some((name, true, _)) = declarator_name(child) {
+                        self.emit(name, SymKind::Function, def, container, 0, child);
+                    }
+                }
+                "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_else"
+                | "preproc_elif"
+                | "preproc_elifdef"
+                | "linkage_specification"
+                | "declaration_list"
+                | "ERROR"
+                | "template_declaration"
+                | "export_declaration" => self.top(child, container, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    fn function_def(&mut self, node: Node, container: u32) {
+        let ty = node
+            .child_by_field_name("type")
+            .map(|t| self.type_name(t))
+            .unwrap_or(0);
+        let decl = node.child_by_field_name("declarator");
+        let found = decl.and_then(declarator_name).or_else(|| {
+            // Header split by unknown macros: look for a function declarator.
+            named_children(node)
+                .filter(|c| c.kind() != "compound_statement")
+                .find_map(|c| find_function_declarator(c, 0))
+                .and_then(declarator_name)
+        });
+        if let Some((name, _, scope)) = found {
+            if name.kind() == "primitive_type" {
+                return;
+            }
+            let cont = match scope {
+                Some(s) => self.type_name_any(s),
+                None => container,
+            };
+            self.emit(name, SymKind::Function, true, cont, ty, node);
+        }
+    }
+
+    fn type_name_any(&mut self, n: Node) -> u32 {
+        match n.kind() {
+            "namespace_identifier" | "type_identifier" | "identifier" => {
+                let b = self.text(n);
+                self.intern(b)
+            }
+            _ => self.type_name(n),
+        }
+    }
+
+    fn declaration(&mut self, node: Node, container: u32) {
+        let mut is_extern = false;
+        for c in named_children(node) {
+            if c.kind() == "storage_class_specifier" && self.text(c) == b"extern" {
+                is_extern = true;
+            }
+        }
+        let is_typedef_like = false;
+        let _ = is_typedef_like;
+        let decls = fields(node, "declarator");
+        let ty_node = node.child_by_field_name("type");
+        let hint = decls
+            .first()
+            .and_then(|d| declarator_name(*d))
+            .map(|(n, _, _)| self.text(n).to_vec());
+        let field_ctx = node.kind() == "field_declaration";
+        let ty = match ty_node {
+            Some(t) if field_ctx => {
+                self.field_type(t, container, hint.as_deref(), decls.is_empty())
+            }
+            Some(t) => {
+                let anon = hint.clone();
+                self.type_spec(t, anon.as_deref(), container, decls.is_empty())
+            }
+            None => 0,
+        };
+        for d in decls {
+            let Some((name, is_fn, scope)) = declarator_name(d) else {
+                continue;
+            };
+            if name.kind() == "primitive_type" {
+                continue;
+            }
+            let cont = match scope {
+                Some(s) => self.type_name_any(s),
+                None => container,
+            };
+            if is_fn {
+                self.emit(name, SymKind::Function, false, cont, ty, node);
+            } else if field_ctx || (container != 0 && self.cpp) {
+                self.emit(name, SymKind::Field, true, cont, ty, node);
+            } else {
+                self.emit(name, SymKind::Variable, !is_extern, cont, ty, node);
+            }
+        }
+    }
+
+    /// Type of a field: nested anonymous aggregates get a synthetic name
+    /// `Container::field` so that field chains can be followed.
+    fn field_type(
+        &mut self,
+        t: Node,
+        container: u32,
+        hint: Option<&[u8]>,
+        no_declarator: bool,
+    ) -> u32 {
+        let is_aggr = matches!(
+            t.kind(),
+            "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+        );
+        if !is_aggr {
+            return self.type_name(t);
+        }
+        let named = t.child_by_field_name("name").is_some();
+        let body = t.child_by_field_name("body");
+        if no_declarator && !named {
+            // C11 anonymous member: its fields belong to the parent.
+            if let Some(b) = body {
+                self.members(b, container, 0);
+            }
+            return 0;
+        }
+        let synth = match (named, hint) {
+            (false, Some(h)) => {
+                let mut s = self.out.strings.resolve(container).to_vec();
+                if !s.is_empty() {
+                    s.extend_from_slice(b"::");
+                }
+                s.extend_from_slice(h);
+                Some(s)
+            }
+            _ => None,
+        };
+        self.type_spec(t, synth.as_deref(), container, no_declarator)
+    }
+
+    /// Handle a struct/union/enum/class specifier. Returns the name to use as
+    /// the type of declarators (tag, or `anon` for anonymous ones).
+    fn type_spec(&mut self, t: Node, anon: Option<&[u8]>, container: u32, standalone: bool) -> u32 {
+        let kind = match t.kind() {
+            "struct_specifier" => SymKind::Struct,
+            "union_specifier" => SymKind::Union,
+            "enum_specifier" => SymKind::Enum,
+            "class_specifier" => SymKind::Class,
+            _ => return self.type_name(t),
+        };
+        let name = t.child_by_field_name("name");
+        let body = t.child_by_field_name("body");
+        let name_id = match (name, body) {
+            (Some(n), Some(_)) => {
+                let n = match n.kind() {
+                    "qualified_identifier" | "template_type" => {
+                        n.child_by_field_name("name").unwrap_or(n)
+                    }
+                    _ => n,
+                };
+                self.emit(n, kind, true, container, 0, t)
+            }
+            (Some(n), None) => {
+                if standalone {
+                    self.emit(n, kind, false, container, 0, t)
+                } else {
+                    self.type_name(t)
+                }
+            }
+            (None, _) => anon.map(|a| self.intern(a)).unwrap_or(0),
+        };
+        if let Some(b) = body {
+            if kind == SymKind::Enum {
+                self.enumerators(b, name_id, 0);
+            } else {
+                self.members(b, name_id, 0);
+            }
+        }
+        name_id
+    }
+
+    fn members(&mut self, list: Node, container: u32, depth: usize) {
+        if self.nest >= MAX_NEST {
+            return;
+        }
+        self.nest += 1;
+        self.members_body(list, container, depth);
+        self.nest -= 1;
+    }
+
+    fn members_body(&mut self, list: Node, container: u32, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for c in named_children(list) {
+            match c.kind() {
+                "field_declaration" | "declaration" => self.declaration_member(c, container),
+                "function_definition" => self.function_def(c, container),
+                "type_definition" | "alias_declaration" => self.typedef(c, container),
+                "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_else"
+                | "preproc_elif"
+                | "preproc_elifdef"
+                | "ERROR"
+                | "template_declaration"
+                | "access_specifier" => self.members(c, container, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    fn declaration_member(&mut self, node: Node, container: u32) {
+        // Same as a declaration, but variables are fields.
+        let decls = fields(node, "declarator");
+        let hint = decls
+            .first()
+            .and_then(|d| declarator_name(*d))
+            .map(|(n, _, _)| self.text(n).to_vec());
+        let ty = match node.child_by_field_name("type") {
+            Some(t) => self.field_type(t, container, hint.as_deref(), decls.is_empty()),
+            None => 0,
+        };
+        for d in decls {
+            let Some((name, is_fn, _)) = declarator_name(d) else {
+                continue;
+            };
+            if name.kind() == "primitive_type" {
+                continue;
+            }
+            if is_fn {
+                self.emit(name, SymKind::Function, false, container, ty, node);
+            } else {
+                self.emit(name, SymKind::Field, true, container, ty, node);
+            }
+        }
+    }
+
+    fn enumerators(&mut self, list: Node, container: u32, depth: usize) {
+        if depth > MAX_DEPTH || self.nest >= MAX_NEST {
+            return;
+        }
+        for c in named_children(list) {
+            match c.kind() {
+                "enumerator" => {
+                    if let Some(n) = c.child_by_field_name("name") {
+                        self.emit(n, SymKind::EnumConst, true, container, 0, c);
+                    }
+                }
+                "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+                | "preproc_elifdef" | "ERROR" => self.enumerators(c, container, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    fn typedef(&mut self, node: Node, container: u32) {
+        if node.kind() == "alias_declaration" {
+            // C++ `using X = T;`
+            if let Some(n) = node.child_by_field_name("name") {
+                let ty = node
+                    .child_by_field_name("type")
+                    .and_then(|t| t.child_by_field_name("type"))
+                    .map(|t| self.type_name(t))
+                    .unwrap_or(0);
+                self.emit(n, SymKind::Typedef, true, container, ty, node);
+            }
+            return;
+        }
+        let decls = fields(node, "declarator");
+        let first = decls
+            .first()
+            .and_then(|d| declarator_name(*d))
+            .map(|(n, _, _)| self.text(n).to_vec());
+        let ty = match node.child_by_field_name("type") {
+            Some(t) => self.type_spec(t, first.as_deref(), container, false),
+            None => 0,
+        };
+        for d in decls {
+            if let Some((name, _, _)) = declarator_name(d) {
+                if name.kind() == "primitive_type" {
+                    continue;
+                }
+                let own = self.text(name).to_vec();
+                // `typedef struct {..} T;`: the struct is named after T already.
+                let ty = if ty != 0 && self.out.strings.resolve(ty) == own.as_slice() {
+                    0
+                } else {
+                    ty
+                };
+                self.emit(name, SymKind::Typedef, true, container, ty, node);
+            }
+        }
+    }
+}
+
+fn find_function_declarator(n: Node, depth: usize) -> Option<Node> {
+    if depth > 8 {
+        return None;
+    }
+    if n.kind() == "function_declarator" {
+        return Some(n);
+    }
+    for c in named_children(n) {
+        if c.kind() == "compound_statement" || c.kind() == "parameter_list" {
+            continue;
+        }
+        if let Some(f) = find_function_declarator(c, depth + 1) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn syms(src: &str) -> Vec<(String, SymKind, bool, String, String)> {
+        syms_lang(src, Lang::C)
+    }
+
+    pub fn syms_lang(src: &str, lang: Lang) -> Vec<(String, SymKind, bool, String, String)> {
+        let mut buf = src.as_bytes().to_vec();
+        let mut p = Parsers::new();
+        let e = extract(
+            &mut buf,
+            lang,
+            &mut p,
+            &ExtractOptions::default(),
+            &AtomicBool::new(false),
+            true,
+        );
+        let s = &e.symbols;
+        s.syms
+            .iter()
+            .map(|x| {
+                (
+                    crate::text::lossy(s.name(x)),
+                    x.kind,
+                    x.def,
+                    crate::text::lossy(s.strings.resolve(x.container)),
+                    crate::text::lossy(s.strings.resolve(x.ty)),
+                )
+            })
+            .collect()
+    }
+
+    fn has(
+        v: &[(String, SymKind, bool, String, String)],
+        name: &str,
+        kind: SymKind,
+        def: bool,
+    ) -> bool {
+        v.iter().any(|x| x.0 == name && x.1 == kind && x.2 == def)
+    }
+
+    fn find<'a>(
+        v: &'a [(String, SymKind, bool, String, String)],
+        name: &str,
+        kind: SymKind,
+    ) -> &'a (String, SymKind, bool, String, String) {
+        v.iter()
+            .find(|x| x.0 == name && x.1 == kind)
+            .unwrap_or_else(|| panic!("{name} {kind:?} not in {v:#?}"))
+    }
+
+    #[test]
+    fn basic_kinds() {
+        let v = syms(
+            "#define M 1\n#define F(x) (x)\nint g = 1, *gp;\nextern int ext;\nvoid proto(int);\nstatic int add(int a, int b) { return a + b; }\n\
+             struct S { int a; struct S *next; };\nunion U { int i; float f; };\nenum E { E_A, E_B = 3 };\ntypedef unsigned char u8;\n\
+             typedef struct { int x; } Anon_t;\ntypedef struct tag { int y; } Tag_t, *PTag_t;\nvoid (*fp)(int);\nstruct Fwd;\n",
+        );
+        assert!(has(&v, "M", SymKind::Macro, true));
+        assert!(has(&v, "F", SymKind::MacroFn, true));
+        assert!(has(&v, "g", SymKind::Variable, true));
+        assert!(has(&v, "gp", SymKind::Variable, true));
+        assert!(has(&v, "ext", SymKind::Variable, false));
+        assert!(has(&v, "proto", SymKind::Function, false));
+        assert!(has(&v, "add", SymKind::Function, true));
+        assert!(
+            !v.iter().any(|x| x.0 == "a" && x.1 == SymKind::Variable),
+            "params are not globals"
+        );
+        assert!(has(&v, "S", SymKind::Struct, true));
+        assert_eq!(find(&v, "next", SymKind::Field).3, "S");
+        assert_eq!(find(&v, "next", SymKind::Field).4, "S");
+        assert!(has(&v, "U", SymKind::Union, true));
+        assert_eq!(find(&v, "f", SymKind::Field).3, "U");
+        assert!(has(&v, "E", SymKind::Enum, true));
+        assert_eq!(find(&v, "E_B", SymKind::EnumConst).3, "E");
+        assert!(has(&v, "u8", SymKind::Typedef, true));
+        assert_eq!(find(&v, "x", SymKind::Field).3, "Anon_t");
+        assert_eq!(find(&v, "Anon_t", SymKind::Typedef).4, "");
+        assert_eq!(find(&v, "y", SymKind::Field).3, "tag");
+        assert_eq!(find(&v, "Tag_t", SymKind::Typedef).4, "tag");
+        assert_eq!(find(&v, "PTag_t", SymKind::Typedef).4, "tag");
+        assert!(has(&v, "fp", SymKind::Variable, true));
+        assert!(has(&v, "Fwd", SymKind::Struct, false));
+    }
+
+    #[test]
+    fn register_struct_nested_bitfields() {
+        let v = syms(
+            "struct st_rscfd {\n  union {\n    unsigned long UINT32;\n    struct { unsigned short L; unsigned short H; } UINT16;\n    struct {\n      unsigned long BRP:10;\n      unsigned long :6;\n      unsigned long SJW:7;\n    } BIT;\n  } C0CFG;\n  union { unsigned char UINT8; } C0CTR;\n};\n#define RSCFD0 (*(volatile struct st_rscfd *)0xFFD00000)\n",
+        );
+        assert_eq!(find(&v, "C0CFG", SymKind::Field).3, "st_rscfd");
+        assert_eq!(find(&v, "C0CFG", SymKind::Field).4, "st_rscfd::C0CFG");
+        assert_eq!(find(&v, "BIT", SymKind::Field).3, "st_rscfd::C0CFG");
+        assert_eq!(find(&v, "BIT", SymKind::Field).4, "st_rscfd::C0CFG::BIT");
+        assert_eq!(find(&v, "BRP", SymKind::Field).3, "st_rscfd::C0CFG::BIT");
+        assert_eq!(find(&v, "SJW", SymKind::Field).3, "st_rscfd::C0CFG::BIT");
+        assert_eq!(find(&v, "UINT8", SymKind::Field).3, "st_rscfd::C0CTR");
+        assert_eq!(find(&v, "RSCFD0", SymKind::Macro).4, "st_rscfd");
+    }
+
+    #[test]
+    fn anonymous_members_flatten() {
+        let v = syms("typedef union { struct { int lo; int hi; }; long all; } Reg_t;\n");
+        assert_eq!(find(&v, "lo", SymKind::Field).3, "Reg_t");
+        assert_eq!(find(&v, "all", SymKind::Field).3, "Reg_t");
+    }
+
+    #[test]
+    fn compiler_keywords_do_not_lose_symbols() {
+        let v = syms(
+            "#pragma ghs section text=\".isr\"\n__interrupt void CAN_Isr(void) { }\n#pragma vector = 0x20\n__interrupt static void isr2(void) {}\n\
+             __packed struct pk { int x : 3; };\n__no_init unsigned char buf[10] @ 0x100;\nstatic inline int f(int a) { return __builtin_clz(a) + __DI(); }\n\
+             #pragma asm\n  mov r1, r2 ; weird }}}\n#pragma endasm\nint after_asm;\n__attribute__((section(\".x\"))) int attr_var;\n__declspec(noreturn) void die(void);\n",
+        );
+        for (n, k, d) in [
+            ("CAN_Isr", SymKind::Function, true),
+            ("isr2", SymKind::Function, true),
+            ("pk", SymKind::Struct, true),
+            ("x", SymKind::Field, true),
+            ("buf", SymKind::Variable, true),
+            ("f", SymKind::Function, true),
+            ("after_asm", SymKind::Variable, true),
+            ("attr_var", SymKind::Variable, true),
+            ("die", SymKind::Function, false),
+        ] {
+            assert!(has(&v, n, k, d), "missing {n} in {v:#?}");
+        }
+    }
+
+    #[test]
+    fn autosar_style() {
+        let v = syms(
+            "FUNC(void, CAN_CODE) Can_Init(P2CONST(Can_ConfigType, AUTOMATIC, CAN_APPL_CONST) Config)\n{\n  VAR(uint8, AUTOMATIC) idx;\n}\n\
+             STATIC FUNC(Std_ReturnType, CAN_CODE) Can_Local(void);\nVAR(Can_StateType, CAN_VAR) Can_State;\nstatic CONST(uint8, CAN_CONST) Can_Tab[3] = {1,2,3};\n\
+             LOCAL_INLINE void helper(void) { }\ntypedef P2FUNC(void, CAN_APPL_CODE, Can_CbkType)(uint8 ch);\n",
+        );
+        assert!(has(&v, "Can_Init", SymKind::Function, true), "{v:#?}");
+        assert!(has(&v, "Can_Local", SymKind::Function, false), "{v:#?}");
+        assert_eq!(find(&v, "Can_State", SymKind::Variable).4, "Can_StateType");
+        assert!(has(&v, "Can_Tab", SymKind::Variable, true));
+        assert!(has(&v, "helper", SymKind::Function, true));
+        assert!(has(&v, "Can_CbkType", SymKind::Typedef, true), "{v:#?}");
+        assert!(!v.iter().any(|x| x.0 == "idx"));
+    }
+
+    #[test]
+    fn macros_survive_broken_file() {
+        let v = syms("int broken( {{{ ;;; \n#define KEEP_ME 1\nstruct { \n#define AND_ME(x) x\n");
+        assert!(has(&v, "KEEP_ME", SymKind::Macro, true));
+        assert!(has(&v, "AND_ME", SymKind::MacroFn, true));
+    }
+
+    #[test]
+    fn conditional_blocks_are_indexed() {
+        let v = syms("#ifdef A\nint cond_a;\n#else\nlong cond_b;\n#endif\n#if X\nvoid fx(void) {}\n#elif Y\nvoid fy(void) {}\n#endif\n");
+        for n in ["cond_a", "cond_b"] {
+            assert!(has(&v, n, SymKind::Variable, true), "{n}");
+        }
+        for n in ["fx", "fy"] {
+            assert!(has(&v, n, SymKind::Function, true), "{n}");
+        }
+    }
+
+    #[test]
+    fn prototype_vs_definition_and_return_type() {
+        let v =
+            syms("struct R; struct R *get_regs(void);\nstruct R *get_regs(void) { return 0; }\n");
+        assert!(has(&v, "get_regs", SymKind::Function, false));
+        assert!(has(&v, "get_regs", SymKind::Function, true));
+        assert_eq!(find(&v, "get_regs", SymKind::Function).4, "R");
+    }
+
+    #[test]
+    fn positions_are_correct() {
+        let src = "/* 😀 */ int x;\r\n\tint yy;\n";
+        let mut buf = src.as_bytes().to_vec();
+        let e = extract(
+            &mut buf,
+            Lang::C,
+            &mut Parsers::new(),
+            &ExtractOptions::default(),
+            &AtomicBool::new(false),
+            false,
+        );
+        let x = e
+            .symbols
+            .syms
+            .iter()
+            .find(|s| e.symbols.name(s) == b"x")
+            .unwrap();
+        assert_eq!((x.line, x.col), (0, 13));
+        let y = e
+            .symbols
+            .syms
+            .iter()
+            .find(|s| e.symbols.name(s) == b"yy")
+            .unwrap();
+        assert_eq!((y.line, y.col), (1, 5));
+    }
+
+    #[test]
+    fn absurd_nesting_does_not_overflow_the_stack() {
+        let n = 20_000;
+        let src = format!(
+            "{}int deep_field;{}\nint after_deep;\n",
+            "struct S { struct { ".repeat(n),
+            "} m; };".repeat(n)
+        );
+        // Run on a thread with a small stack, like the parse threads.
+        let r = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || syms(&src))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(r.iter().any(|s| s.0 == "S"));
+        // Nested #if blocks and C++ namespaces recurse through `top`.
+        let src = format!(
+            "{}int deep_var;\n{}",
+            "#ifdef A\n".repeat(n),
+            "#endif\n".repeat(n)
+        );
+        let ns = format!(
+            "{}int deep_var;{}",
+            "namespace n { ".repeat(n),
+            "}".repeat(n)
+        );
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                syms(&src);
+                syms_lang(&ns, Lang::Cpp);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn huge_file_chunked() {
+        let mut src = String::from("#ifndef BIG_H\n#define BIG_H\n");
+        let mut i = 0;
+        while src.len() < CHUNK_THRESHOLD + 300_000 {
+            src.push_str(&format!(
+                "struct st_r{i} {{\n  union {{ unsigned long UINT32; struct {{ unsigned long B0:1; unsigned long B1:31; }} BIT; }} R{i};\n}};\n#define REG{i} (*(volatile struct st_r{i} *)0x{i:08X})\n"
+            ));
+            i += 1;
+        }
+        src.push_str("#endif\n");
+        let v = syms(&src);
+        let structs = v.iter().filter(|x| x.1 == SymKind::Struct).count();
+        let macros = v.iter().filter(|x| x.1 == SymKind::Macro).count();
+        assert_eq!(structs, i);
+        assert_eq!(macros, i + 1);
+        let last = format!("R{}", i - 1);
+        assert_eq!(find(&v, &last, SymKind::Field).3, format!("st_r{}", i - 1));
+    }
+
+    #[test]
+    fn cpp_basics() {
+        let v = syms_lang(
+            "namespace ns { class Foo { public: int m; void meth(); int inl() { return 1; } }; }\nvoid ns::Foo::meth() {}\nusing Alias = int;\ntemplate<typename T> struct Box { T v; };\n",
+            Lang::Cpp,
+        );
+        if cfg!(feature = "cpp") {
+            assert!(has(&v, "ns", SymKind::Namespace, true), "{v:#?}");
+            assert!(has(&v, "Foo", SymKind::Class, true), "{v:#?}");
+            assert_eq!(find(&v, "m", SymKind::Field).3, "Foo");
+            assert!(has(&v, "meth", SymKind::Function, false), "{v:#?}");
+            assert!(has(&v, "meth", SymKind::Function, true), "{v:#?}");
+            assert!(has(&v, "inl", SymKind::Function, true));
+            assert!(has(&v, "Alias", SymKind::Typedef, true));
+            assert!(has(&v, "Box", SymKind::Struct, true), "{v:#?}");
+        }
+    }
+}

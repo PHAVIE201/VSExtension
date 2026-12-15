@@ -1,0 +1,757 @@
+//! Go to Definition / Declaration.
+//!
+//! Order of resolution:
+//! 1. `#include` line: open the header, found by file name in the index;
+//! 2. local scope of the open document (locals, parameters, labels);
+//! 3. name lookup in the index (+ live symbols of the open document),
+//!    filtered by syntactic context (field / tag / type / identifier), with
+//!    field chains `p->a.b.c` followed through struct types when the type
+//!    of the base can be inferred cheaply;
+//! 4. ranking: same file > same directory > directly included > rest,
+//!    definitions over declarations, non-test folders over test folders.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use lsp_types::{Location, Position, Range, Uri};
+use tree_sitter::Node;
+
+use crate::config::DEFINITION_MAX_RESULTS;
+use crate::docs::{Analysis, Doc};
+use crate::extract::{declarator_name, ExtractOptions, FileSymbols, Parsers};
+use crate::index::{FileRec, Index};
+use crate::symbols::SymKind;
+use crate::text::{utf16_len, word_at};
+use crate::uri::path_to_uri;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Definition,
+    Declaration,
+}
+
+pub fn make_uri(s: &str) -> Option<Uri> {
+    s.parse::<Uri>().ok()
+}
+
+pub fn loc(uri: &str, line: u32, col: u32, len: u32) -> Option<Location> {
+    Some(Location {
+        uri: make_uri(uri)?,
+        range: Range::new(Position::new(line, col), Position::new(line, col + len)),
+    })
+}
+
+/// What kind of entity the cursor names, from the syntax around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ctx {
+    Field,
+    Tag,
+    Type,
+    Ident,
+    Plain,
+}
+
+impl Ctx {
+    fn accepts(self, k: SymKind) -> bool {
+        use SymKind::*;
+        match self {
+            Ctx::Field => matches!(k, Field),
+            Ctx::Tag => k.is_tag(),
+            Ctx::Type => matches!(
+                k,
+                Typedef | Struct | Union | Enum | Class | Macro | MacroFn | Namespace
+            ),
+            Ctx::Ident => matches!(
+                k,
+                Function | Variable | Macro | MacroFn | EnumConst | Typedef | Namespace | Class
+            ),
+            Ctx::Plain => !matches!(k, Field),
+        }
+    }
+}
+
+/// A candidate result.
+#[derive(Debug, Clone)]
+pub struct Cand<'a> {
+    pub file: Option<&'a FileRec>,
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+    pub kind: SymKind,
+    pub def: bool,
+    pub container: &'a [u8],
+    pub ty: &'a [u8],
+    pub tier: u8,
+    pub deprio: bool,
+}
+
+pub struct Resolver<'a> {
+    pub ix: &'a Index,
+    pub doc: &'a Doc,
+    pub an: &'a Analysis,
+    pub live: Option<&'a FileSymbols>,
+    dir_id: Option<u32>,
+    include_suffixes: Vec<String>,
+}
+
+#[cfg(windows)]
+const SEP: char = '\\';
+#[cfg(not(windows))]
+const SEP: char = '/';
+
+pub fn native_suffix(inc: &str) -> String {
+    let mut s: String = inc
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { SEP } else { c })
+        .collect();
+    while s.starts_with(SEP) {
+        s.remove(0);
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+/// Suffix used to match an include against path keys: native separators,
+/// without leading `./` and `../` components (`"../inc/a.h"` → `inc/a.h`).
+pub fn include_suffix(inc: &str) -> String {
+    let s = native_suffix(inc);
+    let mut rest = s.as_str();
+    loop {
+        if let Some(r) = rest.strip_prefix("..").and_then(|r| r.strip_prefix(SEP)) {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('.').and_then(|r| r.strip_prefix(SEP)) {
+            rest = r;
+        } else {
+            break;
+        }
+        rest = rest.trim_start_matches(SEP);
+    }
+    rest.to_string()
+}
+
+fn key_ends_with(key: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    key == suffix || (key.ends_with(suffix) && key[..key.len() - suffix.len()].ends_with(SEP))
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(ix: &'a Index, doc: &'a Doc, an: &'a Analysis) -> Resolver<'a> {
+        let dir_id = doc
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|p| ix.dirs.get(crate::uri::path_key(p).as_bytes()));
+        let include_suffixes = an
+            .includes
+            .iter()
+            .map(|r| include_suffix(&String::from_utf8_lossy(&an.buf[r.clone()])))
+            .filter(|s| !s.is_empty())
+            .collect();
+        Resolver {
+            ix,
+            doc,
+            an,
+            live: an.symbols.as_ref(),
+            dir_id,
+            include_suffixes,
+        }
+    }
+
+    fn tier(&self, f: &FileRec) -> u8 {
+        if Some(f.key.as_str()) == self.doc.key.as_deref() {
+            0
+        } else if Some(f.dir) == self.dir_id {
+            1
+        } else if self
+            .include_suffixes
+            .iter()
+            .any(|s| key_ends_with(&f.key, s))
+        {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// All symbols with this name: index (minus the open file when its live
+    /// symbols are known) + live symbols of the open document.
+    pub fn lookup(&self, name: &[u8]) -> Vec<Cand<'a>> {
+        let mut out = Vec::new();
+        let ix = self.ix;
+        let len = utf16_len(name) as u32;
+        let skip_key = if self.live.is_some() {
+            self.doc.key.as_deref()
+        } else {
+            None
+        };
+        for idx in ix.lookup(name) {
+            let Some(s) = ix.syms.get(idx) else { continue };
+            let Some(f) = ix.file_of(idx) else { continue };
+            if skip_key == Some(f.key.as_str()) {
+                continue;
+            }
+            out.push(Cand {
+                file: Some(f),
+                line: s.line(),
+                col: s.col(),
+                len,
+                kind: s.kind(),
+                def: s.def(),
+                container: ix.name_str(s.container()),
+                ty: ix.name_str(s.ty()),
+                tier: self.tier(f),
+                deprio: f.deprioritized,
+            });
+        }
+        if let Some(live) = self.live {
+            if let Some(id) = live.strings.get(name) {
+                for s in live.syms.iter().filter(|s| s.name == id) {
+                    out.push(Cand {
+                        file: None,
+                        line: s.line,
+                        col: s.col,
+                        len,
+                        kind: s.kind,
+                        def: s.def,
+                        container: live.strings.resolve(s.container),
+                        ty: live.strings.resolve(s.ty),
+                        tier: 0,
+                        deprio: false,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Container names equivalent to type `t` (following typedefs and
+    /// macro type hints a few levels).
+    pub fn equivalents(&self, t: &[u8]) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = vec![t.to_vec()];
+        let mut i = 0;
+        while i < out.len() && out.len() < 16 && i < 8 {
+            let cur = out[i].clone();
+            for c in self.lookup(&cur) {
+                if matches!(c.kind, SymKind::Typedef | SymKind::Macro)
+                    && !c.ty.is_empty()
+                    && !out.iter().any(|o| o == c.ty)
+                {
+                    out.push(c.ty.to_vec());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn location(&self, c: &Cand) -> Option<Location> {
+        match c.file {
+            Some(f) => loc(&path_to_uri(Path::new(&f.path)), c.line, c.col, c.len),
+            None => loc(&self.doc.uri, c.line, c.col, c.len),
+        }
+    }
+}
+
+/// Local declaration found in the open document.
+pub struct Local<'t> {
+    pub name: Node<'t>,
+    pub decl: Node<'t>,
+    pub scope: Node<'t>,
+}
+
+fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+}
+
+fn text<'s>(src: &'s [u8], n: Node) -> &'s [u8] {
+    let r = n.byte_range();
+    &src[r.start.min(src.len())..r.end.min(src.len())]
+}
+
+/// Declarators declared by a declaration-like node.
+fn declared<'t>(decl: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
+    let mut c = decl.walk();
+    for d in decl.children_by_field_name("declarator", &mut c) {
+        if let Some((n, _, _)) = declarator_name(d) {
+            if text(src, n) == name {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Find the local declaration (variable, parameter) that `ident` refers to.
+pub fn find_local<'t>(ident: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
+    let pos = ident.start_byte();
+    let mut cur = ident;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "compound_statement" => {
+                let mut best = None;
+                scan_block(p, src, name, pos, &mut best, 0);
+                if let Some((n, d)) = best {
+                    return Some(Local {
+                        name: n,
+                        decl: d,
+                        scope: p,
+                    });
+                }
+            }
+            "for_statement" | "for_range_loop" => {
+                if let Some(init) = p.child_by_field_name("initializer") {
+                    if init.kind() == "declaration" && init.start_byte() < pos {
+                        if let Some(n) = declared(init, src, name) {
+                            return Some(Local {
+                                name: n,
+                                decl: init,
+                                scope: p,
+                            });
+                        }
+                    }
+                }
+            }
+            "function_definition" => {
+                let mut d = p.child_by_field_name("declarator");
+                while let Some(x) = d {
+                    if x.kind() == "function_declarator" {
+                        break;
+                    }
+                    d = x.child_by_field_name("declarator");
+                }
+                if let Some(params) = d.and_then(|f| f.child_by_field_name("parameters")) {
+                    for prm in named_children(params) {
+                        if prm.kind() == "parameter_declaration" {
+                            if let Some(n) = prm
+                                .child_by_field_name("declarator")
+                                .and_then(declarator_name)
+                                .map(|x| x.0)
+                            {
+                                if text(src, n) == name {
+                                    return Some(Local {
+                                        name: n,
+                                        decl: prm,
+                                        scope: p,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            "translation_unit" => return None,
+            _ => {}
+        }
+        cur = p;
+    }
+    None
+}
+
+fn scan_block<'t>(
+    block: Node<'t>,
+    src: &[u8],
+    name: &[u8],
+    pos: usize,
+    best: &mut Option<(Node<'t>, Node<'t>)>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    for c in named_children(block) {
+        if c.start_byte() >= pos {
+            break;
+        }
+        match c.kind() {
+            "declaration" => {
+                if let Some(n) = declared(c, src, name) {
+                    *best = Some((n, c));
+                }
+            }
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
+                scan_block(c, src, name, pos, best, depth + 1)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Type name of a declaration-like node (`struct tag` -> tag, `T` -> T).
+fn decl_type<'s>(decl: Node, src: &'s [u8]) -> Option<&'s [u8]> {
+    let t = decl.child_by_field_name("type")?;
+    type_node_name(t, src)
+}
+
+fn type_node_name<'s>(t: Node, src: &'s [u8]) -> Option<&'s [u8]> {
+    match t.kind() {
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+            t.child_by_field_name("name").map(|n| text(src, n))
+        }
+        "type_identifier" => Some(text(src, t)),
+        "qualified_identifier" | "template_type" => t
+            .child_by_field_name("name")
+            .and_then(|n| type_node_name(n, src)),
+        "type_descriptor" => t
+            .child_by_field_name("type")
+            .and_then(|n| type_node_name(n, src)),
+        _ => None,
+    }
+}
+
+/// Main entry for definition/declaration requests.
+pub fn goto(
+    ix: &Index,
+    doc: &Doc,
+    an: &Analysis,
+    pos: Position,
+    mode: Mode,
+    parsers: &mut Parsers,
+    opts: &ExtractOptions,
+) -> Vec<Location> {
+    let r = Resolver::new(ix, doc, an);
+    let offset = doc.offset(pos);
+    let src = &an.buf[..];
+
+    // 1. #include
+    let line = an.li.line_of(offset);
+    if let Some(inc) = an.includes.iter().find(|i| an.li.line_of(i.start) == line) {
+        let res = include_targets(ix, doc, &String::from_utf8_lossy(&src[inc.clone()]));
+        if !res.is_empty() {
+            return res;
+        }
+    }
+
+    let Some(word) = word_at(src, offset) else {
+        return Vec::new();
+    };
+    let name = &src[word.clone()];
+
+    let mut ctx = Ctx::Plain;
+    let mut containers: Option<Vec<Vec<u8>>> = None;
+    if let Some((tref, base)) = an.tree_at(offset, doc.lang, parsers, opts) {
+        let tree = tref.get();
+        let chunk = &src[base..];
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(word.start - base, word.end - base);
+        if let Some(node) = node.filter(|n| n.byte_range() == (word.start - base..word.end - base))
+        {
+            match node.kind() {
+                "identifier" => {
+                    if let Some(l) = find_local(node, chunk, name) {
+                        let (ln, col) = an.li.position(src, base + l.name.start_byte());
+                        return loc(&doc.uri, ln, col, utf16_len(name) as u32)
+                            .into_iter()
+                            .collect();
+                    }
+                    ctx = Ctx::Ident;
+                }
+                "field_identifier" => {
+                    ctx = Ctx::Field;
+                    if let Some(p) = node.parent().filter(|p| p.kind() == "field_expression") {
+                        if let Some(arg) = p.child_by_field_name("argument") {
+                            containers = expr_containers(&r, arg, chunk, 0);
+                        }
+                    }
+                }
+                "type_identifier" => {
+                    ctx = match node.parent().map(|p| p.kind()) {
+                        Some(
+                            "struct_specifier" | "union_specifier" | "enum_specifier"
+                            | "class_specifier",
+                        ) => Ctx::Tag,
+                        _ => Ctx::Type,
+                    };
+                }
+                "statement_identifier" => {
+                    if let Some(l) = find_label(node, chunk, name) {
+                        let (ln, col) = an.li.position(src, base + l.start_byte());
+                        return loc(&doc.uri, ln, col, utf16_len(name) as u32)
+                            .into_iter()
+                            .collect();
+                    }
+                }
+                "namespace_identifier" => ctx = Ctx::Type,
+                _ => {}
+            }
+        }
+    }
+    if ctx == Ctx::Plain {
+        ctx = textual_context(src, word.start);
+    }
+
+    let mut cands = r.lookup(name);
+    if let Some(cs) = &containers {
+        let filtered: Vec<Cand> = cands
+            .iter()
+            .filter(|c| c.kind == SymKind::Field && cs.iter().any(|x| x == c.container))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            cands = filtered;
+        }
+    }
+    rank(&r, cands, ctx, mode)
+}
+
+/// Field-access / tag context guessed from the text (no syntax tree, or
+/// cursor inside a macro body).
+fn textual_context(src: &[u8], start: usize) -> Ctx {
+    let mut i = start;
+    while i > 0 && (src[i - 1] == b' ' || src[i - 1] == b'\t') {
+        i -= 1;
+    }
+    if i >= 1 && src[i - 1] == b'.' && !(i >= 2 && src[i - 2] == b'.') {
+        return Ctx::Field;
+    }
+    if i >= 2 && &src[i - 2..i] == b"->" {
+        return Ctx::Field;
+    }
+    for kw in [&b"struct"[..], b"union", b"enum", b"class"] {
+        if i >= kw.len()
+            && &src[i - kw.len()..i] == kw
+            && (i == kw.len() || !crate::text::is_ident_char(src[i - kw.len() - 1]))
+        {
+            return Ctx::Tag;
+        }
+    }
+    Ctx::Plain
+}
+
+fn find_label<'t>(node: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
+    let mut f = node;
+    while f.kind() != "function_definition" {
+        f = f.parent()?;
+    }
+    let body = f.child_by_field_name("body")?;
+    let mut stack = vec![body];
+    let mut steps = 0;
+    while let Some(n) = stack.pop() {
+        steps += 1;
+        if steps > 200_000 {
+            break;
+        }
+        if n.kind() == "labeled_statement" {
+            if let Some(l) = n.child_by_field_name("label") {
+                if text(src, l) == name {
+                    return Some(l);
+                }
+            }
+        }
+        stack.extend(named_children(n));
+    }
+    None
+}
+
+/// Container names (struct/union types) of the value of expression `e`.
+fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Vec<Vec<u8>>> {
+    if depth > 16 {
+        return None;
+    }
+    match e.kind() {
+        "identifier" => {
+            let name = text(src, e);
+            if let Some(l) = find_local(e, src, name) {
+                return decl_type(l.decl, src).map(|t| r.equivalents(t));
+            }
+            // Global variable / register macro / function pointer, ...
+            let mut set: Vec<Vec<u8>> = Vec::new();
+            for c in r.lookup(name) {
+                if matches!(c.kind, SymKind::Variable | SymKind::Macro) && !c.ty.is_empty() {
+                    for t in r.equivalents(c.ty) {
+                        if !set.contains(&t) {
+                            set.push(t);
+                        }
+                    }
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        "field_expression" => {
+            let base = expr_containers(r, e.child_by_field_name("argument")?, src, depth + 1)?;
+            let field = text(src, e.child_by_field_name("field")?);
+            let mut set: Vec<Vec<u8>> = Vec::new();
+            for c in r.lookup(field) {
+                if c.kind == SymKind::Field
+                    && !c.ty.is_empty()
+                    && base.iter().any(|b| b == c.container)
+                {
+                    for t in r.equivalents(c.ty) {
+                        if !set.contains(&t) {
+                            set.push(t);
+                        }
+                    }
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        "parenthesized_expression" => expr_containers(r, named_children(e).next()?, src, depth + 1),
+        "pointer_expression" | "subscript_expression" => {
+            expr_containers(r, e.child_by_field_name("argument")?, src, depth + 1)
+        }
+        "cast_expression" => {
+            let t = e.child_by_field_name("type")?;
+            type_node_name(t, src).map(|t| r.equivalents(t))
+        }
+        "call_expression" => {
+            let f = e.child_by_field_name("function")?;
+            if f.kind() != "identifier" {
+                return None;
+            }
+            let mut set: Vec<Vec<u8>> = Vec::new();
+            for c in r.lookup(text(src, f)) {
+                if c.kind == SymKind::Function && !c.ty.is_empty() {
+                    for t in r.equivalents(c.ty) {
+                        if !set.contains(&t) {
+                            set.push(t);
+                        }
+                    }
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        _ => None,
+    }
+}
+
+/// Context filter, definition/declaration preference, priority grouping.
+pub fn rank(r: &Resolver, cands: Vec<Cand>, ctx: Ctx, mode: Mode) -> Vec<Location> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let by_ctx: Vec<Cand> = cands
+        .iter()
+        .filter(|c| ctx.accepts(c.kind))
+        .cloned()
+        .collect();
+    let cands = if by_ctx.is_empty() { cands } else { by_ctx };
+    let want_def = mode == Mode::Definition;
+    let preferred: Vec<Cand> = cands
+        .iter()
+        .filter(|c| c.def == want_def)
+        .cloned()
+        .collect();
+    let mut cands = if preferred.is_empty() {
+        cands
+    } else {
+        preferred
+    };
+    cands.sort_by(|a, b| {
+        (
+            a.tier,
+            a.deprio,
+            a.file.map(|f| f.path.as_str()).unwrap_or(""),
+            a.line,
+            a.col,
+        )
+            .cmp(&(
+                b.tier,
+                b.deprio,
+                b.file.map(|f| f.path.as_str()).unwrap_or(""),
+                b.line,
+                b.col,
+            ))
+    });
+    // Only the best priority group ("equivalent" results) is returned.
+    let best = (cands[0].tier, cands[0].deprio);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for c in cands.iter().filter(|c| (c.tier, c.deprio) == best) {
+        let key = (c.file.map(|f| f.key.as_str()).unwrap_or(""), c.line, c.col);
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(l) = r.location(c) {
+            out.push(l);
+        }
+        if out.len() >= DEFINITION_MAX_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Files matching an `#include` path, best first.
+pub fn include_targets(ix: &Index, doc: &Doc, inc: &str) -> Vec<Location> {
+    let suffix = include_suffix(inc.trim());
+    if suffix.is_empty() {
+        return Vec::new();
+    }
+    // Relative to the including file first.
+    let relative = doc
+        .path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|d| crate::uri::path_key(&d.join(inc.trim())));
+    let mut hits: Vec<&FileRec> = ix
+        .live_files()
+        .map(|(_, f)| f)
+        .filter(|f| key_ends_with(&f.key, &suffix))
+        .collect();
+    if let Some(rel) = &relative {
+        let rel = normalize_key(rel);
+        if let Some(f) = hits.iter().find(|f| f.key == rel) {
+            let f = *f;
+            hits = vec![f];
+        }
+    }
+    hits.sort_by(|a, b| {
+        (a.deprioritized, a.path.len(), &a.path).cmp(&(b.deprioritized, b.path.len(), &b.path))
+    });
+    hits.iter()
+        .take(DEFINITION_MAX_RESULTS)
+        .filter_map(|f| loc(&path_to_uri(Path::new(&f.path)), 0, 0, 0))
+        .collect()
+}
+
+/// Resolve `.` and `..` components lexically in a path key.
+fn normalize_key(k: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for p in k.split(SEP) {
+        match p {
+            "." => {}
+            ".." if parts.len() > 1 => {
+                parts.pop();
+            }
+            _ => parts.push(p),
+        }
+    }
+    parts.join(&SEP.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_matching() {
+        let s = native_suffix("sub/x.h");
+        let k = |p: &str| p.replace('/', &SEP.to_string());
+        assert!(key_ends_with(&k("/r/a/sub/x.h"), &s));
+        assert!(!key_ends_with(&k("/r/a/mysub/x.h"), &s));
+        assert!(key_ends_with(&k("/r/x.h"), &native_suffix("x.h")));
+        assert!(!key_ends_with(&k("/r/ax.h"), &native_suffix("x.h")));
+        assert_eq!(normalize_key(&k("/r/a/../b/./c.h")), k("/r/b/c.h"));
+        assert_eq!(
+            include_suffix("../../common/types.h"),
+            native_suffix("common/types.h")
+        );
+        assert_eq!(include_suffix("./../x.h"), native_suffix("x.h"));
+        assert_eq!(include_suffix(".hidden/x.h"), native_suffix(".hidden/x.h"));
+        assert_eq!(include_suffix(".."), native_suffix(".."));
+    }
+
+    #[test]
+    fn textual_contexts() {
+        assert_eq!(textual_context(b"a.b", 2), Ctx::Field);
+        assert_eq!(textual_context(b"a->b", 3), Ctx::Field);
+        assert_eq!(textual_context(b"struct  S", 8), Ctx::Tag);
+        assert_eq!(textual_context(b"mystruct S", 9), Ctx::Plain);
+        assert_eq!(textual_context(b"x", 0), Ctx::Plain);
+    }
+}
