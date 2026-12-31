@@ -74,7 +74,8 @@ The index cache is one file in the extension's workspace storage, never in your 
   CI rejects any other write or process start in the code, and compares a workspace byte for byte
   (and its timestamps) after using every feature in a real VS Code on Windows and Linux.
 - No network, no telemetry, no child processes besides the bundled server.
-- Never reads outside the workspace folders.
+- Never reads outside the workspace folders. (Reading a file may update its access time. The operating
+  system does that for every program.)
 - Rust server with `#![forbid(unsafe_code)]`; `cargo audit`, `cargo deny` and `npm audit` in CI.
 
 ## Performance

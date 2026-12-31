@@ -20,8 +20,11 @@ pub const CHUNK_THRESHOLD: usize = 2 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 512 * 1024;
 /// The same for open documents, where requests parse one chunk again.
 pub const DOC_CHUNK_SIZE: usize = 16 * 1024;
-/// A single tree-sitter parse may not take longer than this.
+/// A single tree-sitter parse may not take longer than this. (Text that is no
+/// code at all can take the parser quadratic time or worse.)
 const PARSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for open documents, which requests wait for.
+const DOC_PARSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DEPTH: usize = 256;
 /// Limit on nested struct/union/enum bodies (they recurse through several
 /// functions and restart `depth`): a stack overflow cannot be caught.
@@ -118,6 +121,7 @@ impl ExtractOptions {
 
 /// tree-sitter parsers, one set per thread.
 pub struct Parsers {
+    timeout: Duration,
     c: Parser,
     #[cfg(feature = "cpp")]
     cpp: Option<Parser>,
@@ -136,9 +140,17 @@ impl Parsers {
         // recover at runtime, parsing then simply yields no tree.
         let _ = c.set_language(&tree_sitter_c::LANGUAGE.into());
         Parsers {
+            timeout: PARSE_TIMEOUT,
             c,
             #[cfg(feature = "cpp")]
             cpp: None,
+        }
+    }
+
+    pub fn for_documents() -> Self {
+        Parsers {
+            timeout: DOC_PARSE_TIMEOUT,
+            ..Self::new()
         }
     }
 
@@ -164,10 +176,11 @@ impl Parsers {
         opts: &ExtractOptions,
         cancel: &AtomicBool,
     ) -> Option<(Tree, bool)> {
+        let timeout = self.timeout;
         let (p, cpp) = self.get(lang, opts);
         let started = Instant::now();
         let mut progress = |_: &tree_sitter::ParseState| -> bool {
-            cancel.load(Ordering::Relaxed) || started.elapsed() > PARSE_TIMEOUT
+            cancel.load(Ordering::Relaxed) || started.elapsed() > timeout
         };
         let len = text.len();
         let mut input = |i: usize, _| -> &[u8] {
@@ -397,20 +410,24 @@ fn add_lost_functions(out: &mut FileSymbols, buf: &[u8], li: &LineIndex, heads: 
     if heads.is_empty() {
         return;
     }
-    let known: hashbrown::HashSet<u32, BuildIdHasher> = out
-        .syms
-        .iter()
-        .filter(|s| s.def && matches!(s.kind, SymKind::Function | SymKind::MacroDecl))
-        .map(|s| s.start)
-        .collect();
+    let mut lost: hashbrown::HashSet<u32, BuildIdHasher> =
+        heads.iter().map(|h| h.name.start as u32).collect();
+    for s in &out.syms {
+        if s.def && matches!(s.kind, SymKind::Function | SymKind::MacroDecl) {
+            lost.remove(&s.start);
+        }
+    }
+    if lost.is_empty() {
+        return;
+    }
+    // The parser may have taken the header for a prototype.
+    out.syms
+        .retain(|s| s.kind == SymKind::Call || !lost.contains(&s.start));
     for h in heads {
         let start = h.name.start as u32;
-        if known.contains(&start) {
+        if !lost.contains(&start) {
             continue;
         }
-        // The parser may have taken the header for a prototype.
-        out.syms
-            .retain(|s| s.start != start || s.kind == SymKind::Call);
         let name = match &h.text {
             Some(t) => out.strings.intern(t),
             None => out.strings.intern(&buf[h.name.clone()]),
@@ -461,6 +478,8 @@ fn all_named_children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
 enum InBody {
     #[default]
     Other,
+    /// What contains statements.
+    Block,
     Declaration,
     Type,
     Call,
@@ -479,6 +498,8 @@ fn kinds_in_bodies(node: Node, cpp: bool) -> &'static [InBody] {
                     "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier",
                 ) => InBody::Type,
                 Some("call_expression") => InBody::Call,
+                Some("compound_statement" | "case_statement") => InBody::Block,
+                Some(kind) if kind.starts_with("preproc_") => InBody::Block,
                 _ => InBody::Other,
             })
             .collect()
@@ -723,6 +744,9 @@ impl<'a> Walker<'a> {
         }
         let kinds = kinds_in_bodies(body, self.cpp);
         let mut seen: Vec<(u32, u8)> = Vec::new();
+        // The nodes around the current one (`Node::parent` starts at the root
+        // every time).
+        let mut around: Vec<InBody> = Vec::new();
         let mut cur = body.walk();
         let mut steps = 0usize;
         'walk: loop {
@@ -732,10 +756,7 @@ impl<'a> Walker<'a> {
             let types = match what {
                 InBody::Declaration => true,
                 // `enum { A, B };` without a declarator.
-                InBody::Type => n.parent().is_some_and(|p| {
-                    matches!(p.kind(), "compound_statement" | "case_statement")
-                        || p.kind().starts_with("preproc_")
-                }),
+                InBody::Type => around.last() == Some(&InBody::Block),
                 _ => false,
             };
             if types && self.nest < MAX_NEST {
@@ -764,6 +785,7 @@ impl<'a> Walker<'a> {
                 }
             }
             if steps < 1_000_000 && cur.goto_first_child() {
+                around.push(what);
                 continue;
             }
             loop {
@@ -776,6 +798,7 @@ impl<'a> Walker<'a> {
                 if !cur.goto_parent() {
                     break 'walk;
                 }
+                around.pop();
             }
         }
     }

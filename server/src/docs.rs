@@ -81,7 +81,8 @@ pub struct Analysis {
     pub tree: Option<Tree>,
     /// Chunk starts for big documents.
     pub boundaries: Vec<usize>,
-    /// Symbols of the live text (documents up to `LIVE_SYMBOLS_LIMIT`).
+    /// Symbols of the live text (documents up to `LIVE_SYMBOLS_LIMIT` that
+    /// can be parsed).
     pub symbols: Option<FileSymbols>,
     pub includes: Vec<Range<usize>>,
 }
@@ -105,7 +106,8 @@ impl Analysis {
                 li,
                 tree: e.tree,
                 boundaries: e.boundaries,
-                symbols: Some(e.symbols),
+                // If the parser gave up, the index knows as much or more.
+                symbols: (!e.incomplete).then_some(e.symbols),
                 includes: e.includes,
                 buf,
             };

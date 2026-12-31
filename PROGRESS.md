@@ -96,6 +96,11 @@ and, on Windows, attributes. `tests/safety.rs` does the same for the server alon
 Removed because of Rule Zero: the client of v0.2.0 made the server binary executable (`chmod`) if an
 installer had dropped the bit. That is a write outside `storageUri`; now the log says what to do.
 
+What an extension cannot prevent: the operating system may record when a file or folder was last *read*
+(access time; on Linux by default at most once a day, on Windows usually switched off), as for every
+program that opens it: the compiler, git, VS Code itself. It is not compared by the tests. No other
+time stamp changes.
+
 ### Task 2: bug table
 "Red" = the test was run against v0.2.0 and failed there.
 
@@ -155,6 +160,8 @@ installer had dropped the bit. That is a write outside `storageUri`; now the log
 | 52 | F12 or fallback inside an open header of 20 MB takes 100-300 ms and blocks other requests | the whole text was scanned twice on the main thread | parse only the part around the cursor (16 KB), scan once | measured below |
 | 53 | F12 inside very deep nesting (4,000 levels, generated code) takes up to 7 s (v0.2.0 too) | walking to the parent node starts at the root every time (O(n^2)) | walk down once (`path_to` in `resolve.rs`) | `hardening.rs` (`requests_in_endless_nesting`) |
 | 54 | The outline of such a file may exceed the nesting that a JSON reader accepts | the outline nested without a limit | at most 32 levels (`features.rs`) | same test |
+| 55 | A file with very deeply nested `struct` in a function body takes 30 s to index (0.3 MB, 20,000 levels) | as bug 53, in the walk over function bodies | the kinds of the nodes around the current one are kept (`extract.rs`) | `hardening.rs` (`endless_nesting`) |
+| 56 | An open file whose content is no code can block the server for 30 s after every change (v0.2.0 too) | the error recovery of tree-sitter takes quadratic time or worse on some garbage; the limit was made for the background index | 5 s for open documents, which then use what the index knows | `hardening.rs` (`requests_in_text_that_is_no_code`) |
 
 Checked and found right: no deadlock between the locks (always filter, then index), the cache is
 replaced in one step, Rust opens files on Windows so that others can write, rename and delete them.
@@ -281,6 +288,12 @@ equal or lower.
 | Damaged, cut off or old cache (each part of the file) | rebuilt silently, right answers, a valid file afterwards |
 | Storage that is a file, or a folder in place of the cache file | no cache, everything else works, nothing removed |
 | Two "branches": 200 of 300 files change, vanish or appear at once, with and without a running server | right answers after the update, no old jump |
+
+Search for slow input: 2,300 generated files that repeat 1-4 random tokens (C, C++, directives, broken
+quotes and comments), and 589 other files of the clones (PDF, ZIP, XML, assembler, ...) under a `.inc`
+name. No crash; `lexer.rs`, `dialect.rs` and `compact.rs` stay below 2 ms per 40 KB; tree-sitter needs up to
+its time limit (30 s in the background, 5 s for open documents) on a few of the generated ones, at most 3 s on
+the real ones. Bug 55 was found this way.
 
 By hand on Linux: a storage of 1 MB on a full disk (index works, no cache, the temporary file is
 removed; an existing good cache is still loaded), and the real cache of v0.2.0 (replaced silently by

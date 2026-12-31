@@ -187,6 +187,8 @@ const NESTED: &[(&str, &str, &str)] = &[
     ("void f(void) { ", "else if (a) ", ""),
     ("", "struct s { ", "} m;"),
     ("struct s { ", "union { ", "};"),
+    ("void f(void) { ", "struct s { ", "} m;"),
+    ("void f(void) { ", "switch (a) { case 1: ", "}"),
     ("", "\n#if A\n", "\n#endif\n"),
     ("", "\n#if A\nint a;\n#else\n", ""),
     ("int ", "*", ""),
@@ -252,6 +254,36 @@ fn requests_in_endless_nesting() {
         assert!(t.elapsed() < Duration::from_secs(20), "{nested:?}");
     }
     assert_eq!(symbol_lines(&mut l, "alive"), [0]);
+    l.shutdown();
+}
+
+/// Text the parser needs ages for (it is no code at all) must not block the
+/// server: requests are answered from what is known without a syntax tree.
+#[test]
+fn requests_in_text_that_is_no_code() {
+    let garbage = format!("#define LIMIT 4\nint x = {}LIMIT\n", "~->".repeat(15_000));
+    let f = Fixture::with(&[("other.c", "int other;\n")]);
+    let mut l = f.server(json!({}));
+    f.write("a.c", garbage.as_bytes());
+    l.open("a.c");
+    let t = Instant::now();
+    let at = garbage.rfind("LIMIT").unwrap() - garbage.find("int").unwrap();
+    let doc = json!({"uri": l.uri("a.c")});
+    let d = l.request(
+        "textDocument/definition",
+        json!({"textDocument": doc, "position": {"line": 1, "character": at}}),
+    );
+    let first = t.elapsed();
+    assert!(first < Duration::from_secs(20), "{first:?}");
+    // (The occurrences, as long as the file is not indexed.)
+    let define = json!({"line": 0, "character": 8});
+    let found = d.as_array().unwrap();
+    assert!(found.iter().any(|r| r["range"]["start"] == define), "{d}");
+    // Not parsed again for every request.
+    let t = Instant::now();
+    l.request("textDocument/documentSymbol", json!({"textDocument": doc}));
+    assert_eq!(symbol_lines(&mut l, "other"), [0]);
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     l.shutdown();
 }
 

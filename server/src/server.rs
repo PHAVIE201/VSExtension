@@ -269,7 +269,7 @@ pub fn run(conn: Connection) -> Result<(), BoxErr> {
         shared,
         roots,
         docs: Docs::default(),
-        parsers: Parsers::new(),
+        parsers: Parsers::for_documents(),
         indexer_tx: itx,
         indexer: Some(indexer),
         search: Worker::new("search", conn.sender.clone()),

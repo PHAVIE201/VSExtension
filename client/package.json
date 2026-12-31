@@ -2,7 +2,7 @@
   "name": "c-nav-lite",
   "displayName": "C Nav Lite",
   "description": "Fast, lightweight Go to Definition for large embedded C/C++ codebases.",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "publisher": "phavie201",
   "license": "MIT",
   "icon": "icon.png",
