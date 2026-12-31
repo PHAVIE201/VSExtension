@@ -65,6 +65,8 @@ The index cache is one file in the extension's workspace storage, never in your 
 - Field chains use cheap type inference; when it fails, all fields with that name are offered.
 - Hover is empty where F12 only finds plain occurrences of a name or a field declared by a macro.
 - Call hierarchy only sees direct calls `f(...)`, not calls through pointers.
+- The first request after opening a file, and after every change of its text, parses the file: about
+  0.3 s per MB. Files above 2 MB are only parsed around the cursor until they are edited.
 - Symlinks are skipped.
 
 ## Safety
@@ -87,24 +89,24 @@ Both versions were measured in turn on the same machine, median of 3 runs.
 
 | Metric | Target | v0.2.0 | v1.0.0 |
 |---|---|---|---|
-| First index | < 60 s | 55.3 s | 38.7 s |
+| First index | < 60 s | 63.2 s | 35.9 s |
 | Reload from cache | < 2 s | 0.9 s | 0.5 s |
-| Peak RAM during the index | ≤ v0.2.0 | 322 MB | 304 MB |
+| Peak RAM during the index | ≤ v0.2.0 | 323 MB | 300 MB |
 | Idle RAM after first index | ≤ v0.2.0 | 283 MB | 280 MB |
 | Idle RAM after cache load | ≤ v0.2.0 | 260 MB | 258 MB |
 | Cache file | ≤ v0.2.0 | 190 MB | 190 MB |
-| Go to Definition p50 / p95 / max | p95 < 50 ms | 0.5 / 36.3 / 115 ms | 0.6 / 36.6 / 112 ms |
-| Hover p95 | — | 36.8 ms | 36.5 ms |
-| Call hierarchy (prepare + incoming + outgoing) p95 | — | 9.0 ms | 8.9 ms |
+| Go to Definition p50 / p95 / max | p95 < 50 ms | 0.6 / 37.2 / 124 ms | 0.5 / 36.1 / 120 ms |
+| Hover p95 | — | 38.4 ms | 38.4 ms |
+| Call hierarchy (prepare + incoming + outgoing) p95 | — | 10.0 ms | 10.0 ms |
 | Idle CPU | 0 % | 0.0 % | 0.0 % |
 
 The generated code above contains no function calls. With `--calls 3` (about 1.1 M call sites)
-v1.0.0 uses 303 MB idle (v0.2.0: 305 MB) and answers definitions with p95 33.9 ms. Most slow requests
+v1.0.0 uses 303 MB idle (v0.2.0: 305 MB) and answers definitions with p95 37.4 ms. Most slow requests
 are the first request on a newly opened file (parsing it).
 
 Real repositories are usually much smaller. The FSP sources of Renesas (3,817 files, 166 MB): first
-index 5 s (v0.2.0: 15 s), 115 MB idle after the first index, 39 MB after a cache load, definition p95
-7 ms.
+index 6 s (v0.2.0: 15 s), 58-170 MB idle after the first index (median 114 MB; v0.2.0: 135 MB), 39 MB after
+a cache load, definition p95 8 ms.
 
 Reproduce:
 

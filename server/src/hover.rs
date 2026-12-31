@@ -511,7 +511,11 @@ fn parse_int(e: &[u8]) -> Option<i128> {
     } else {
         s.parse::<i128>().ok()?
     };
-    Some(if neg { -v } else { v })
+    if neg {
+        v.checked_neg()
+    } else {
+        Some(v)
+    }
 }
 
 fn is_ident(b: &[u8]) -> bool {
@@ -584,7 +588,7 @@ fn enum_value(w: &Window, code: &[Vec<u8>], line: u32, at: usize, name: &[u8]) -
             }),
             None if unsure => None,
             None if known.is_empty() => Some(0),
-            None => prev.map(|p| p + 1),
+            None => prev.and_then(|p| p.checked_add(1)),
         };
         prev = val;
         known.push((n, val));

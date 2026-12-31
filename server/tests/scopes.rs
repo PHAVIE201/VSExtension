@@ -126,6 +126,7 @@ fn macro_parameters() {
             "m.h",
             "#define ADD(a, b) ((a) + (b))\n#define LONG(x, \\\n             y) \\\n  do { use(x); \\\n       use(y); } while (0)\n#define PLAIN a\n",
         ),
+        ("end.h", "#define WRAP(v) use(v) \\\n\n\nint v;\n"),
     ]);
     let mut l = f.server(json!({}));
     l.open("m.h");
@@ -139,6 +140,53 @@ fn macro_parameters() {
     assert_eq!(l.locations(&r).len(), 2, "{r}");
     let code = l.hover_code("m.h", "((|a) + ", 0);
     assert_eq!(code, "#define ADD(a, b) ((a) + (b))");
+    // A `\` in front of an empty line: the directive ends there.
+    l.open("end.h");
+    let r = l.at_request("textDocument/references", "end.h", "use(|v)", 0);
+    assert_eq!(l.locations(&r).len(), 2, "{r}");
+    l.shutdown();
+}
+
+/// The scope of a parameter of a prototype or function pointer is its list.
+#[test]
+fn parameters_of_prototypes() {
+    let f = Fixture::with(&[
+        ("noise.c", "int key;\n"),
+        (
+            "p.h",
+            "int f(int first, int key);\nint g(char *key, int n[key]);\n\
+             typedef int (*cb_t)(void *key);\nstruct s { int (*open)(int len, long key); };\n",
+        ),
+        (
+            "p.c",
+            "int h(void (*cb)(short key), int z) { return z + key; }\nint k(int key) { return key; }\n",
+        ),
+        ("p.cpp", "struct C { int m(int key) const; int n(int v = key); };\n"),
+    ]);
+    let mut l = f.server(json!({}));
+    for rel in ["p.h", "p.c", "p.cpp"] {
+        l.open(rel);
+    }
+    for own in [
+        "first, int |key",
+        "char *|key",
+        "void *|key",
+        "len, long |key",
+    ] {
+        goes_to(&mut l, "p.h", own, ("p.h", own));
+    }
+    goes_to(&mut l, "p.h", "n[|key", ("p.h", "char *|key"));
+    goes_to(&mut l, "p.c", "(short |key", ("p.c", "(short |key"));
+    goes_to(&mut l, "p.c", "z + |key", ("noise.c", "int |key"));
+    goes_to(&mut l, "p.c", "k(int |key", ("p.c", "k(int |key"));
+    goes_to(&mut l, "p.c", "{ return |key", ("p.c", "k(int |key"));
+    goes_to(&mut l, "p.cpp", "m(int |key", ("p.cpp", "m(int |key"));
+    goes_to(&mut l, "p.cpp", "v = |key", ("noise.c", "int |key"));
+    let r = l.at_request("textDocument/references", "p.h", "char *|key", 0);
+    assert_eq!(l.locations(&r).len(), 2, "{r}");
+    // The parameter of a function: all of the function.
+    let r = l.at_request("textDocument/references", "p.c", "k(int |key", 0);
+    assert_eq!(l.locations(&r).len(), 2, "{r}");
     l.shutdown();
 }
 

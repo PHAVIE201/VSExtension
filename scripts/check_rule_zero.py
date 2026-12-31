@@ -215,8 +215,11 @@ def check(files: dict) -> Report:
     cargo = files["server/Cargo.toml"]
     if "server/build.rs" in files:
         r.errors.append("server/build.rs: no build script")
-    deps = re.search(r"^\[dependencies\]\n(.*?)(?=^\[|\Z)", cargo, re.S | re.M)
-    names = set(re.findall(r"^([\w-]+)\s*=", deps[1], re.M)) if deps else set()
+    names = set()
+    # `[dependencies]`, `[dependencies.x]`, `[target.'cfg(..)'.dependencies]`, `[build-dependencies]`; not the ones of tests.
+    for m in re.finditer(r"^\[([^\n]*)\][^\n]*\n(.*?)(?=^\[|\Z)", cargo, re.S | re.M):
+        if (t := re.search(r"(?:^|[.\s])(build-)?dependencies(?:\.([\w-]+))?\s*$", m[1])):
+            names |= {t[2]} if t[2] else set(re.findall(r"^\s*\"?([\w-]+)\"?\s*[=.]", m[2], re.M))
     for d in sorted(names - RUST_DEPENDENCIES):
         r.errors.append(f"server/Cargo.toml: unknown dependency `{d}`")
     deps = set(json.loads(files["client/package.json"]).get("dependencies", {}))
@@ -284,6 +287,12 @@ TS_GOOD = [
     "if (fs.existsSync(a)) { b(); }",
 ]
 
+CARGO_BAD = [
+    '[dependencies.tempfile]\nversion = "3"',
+    '[target.\'cfg(windows)\'.dependencies]\nwinapi = "0.3"',
+    '[build-dependencies]\ncc = "1"',
+]
+
 
 def self_test(files: dict) -> list:
     failed = check(files).errors  # must be clean, or nothing below counts
@@ -305,6 +314,9 @@ def self_test(files: dict) -> list:
         failed.append("the storage modules may not do everything either")
     if not run("server/src/new.rs", "fn x() { fs::rename(a, b); }") or not run("client/src/new.ts", "fs.rmSync(a);"):
         failed.append("new files must be checked, too")
+    for table in CARGO_BAD:
+        if not check({**files, "server/Cargo.toml": files["server/Cargo.toml"] + "\n" + table}).errors:
+            failed.append(f"not found: {table}")
     if not check({**files, "server/src/lib.rs": files["server/src/lib.rs"].replace("forbid", "warn")}).errors:
         failed.append("missing forbid(unsafe_code) not found")
     return failed
@@ -314,7 +326,7 @@ def main() -> int:
     files = load()
     if "--self-test" in sys.argv:
         failed = self_test(files)
-        print("\n".join(failed) or f"self-test passed ({len(RUST_BAD) + len(TS_BAD) + 5} violations found)")
+        print("\n".join(failed) or f"self-test passed ({len(RUST_BAD) + len(TS_BAD) + len(CARGO_BAD) + 5} violations found)")
         return 1 if failed else 0
     r = check(files)
     if "--list" in sys.argv:

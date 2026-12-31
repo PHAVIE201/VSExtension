@@ -28,11 +28,14 @@ First stable release. Existing settings keep their names, defaults and meaning.
 - Files and folders that are moved, copied or changed by git or a build are always picked up, also
   during long builds and in the first seconds after opening a window.
 - A file that cannot be read for a moment keeps its symbols.
+- F12, hover and references on a parameter of a prototype or function pointer stay in its parameter list
+  (they went to other symbols of that name).
+- Files above 2 MB no longer lose an enum constant after `#else`.
 - Rebuild Index works after repeated crashes; quick settings changes no longer leave two servers or
   none; one invalid setting no longer resets the others.
 - Assembler functions (`#pragma inline_asm`, `__ASM`) no longer disturb the code after them.
 - Generated code with thousands of nested levels no longer blocks the server for seconds. The outline
-  shows at most 32 levels.
+  shows at most 32 levels. An open file that is no code at all blocks it for at most 5 s (was 30 s).
 
 The complete list (cause, fix, test) is in `PROGRESS.md`.
 
@@ -55,6 +58,8 @@ The complete list (cause, fix, test) is in `PROGRESS.md`.
   repository only follows its own rules, rules ignore upper and lower case on Windows, and links are
   never followed. A changed `.gitignore` takes effect at once.
 - The workspace is compared with the index once more 10 seconds after opening.
+- The outline of files of 2 to 8 MB without unsaved changes is a flat list without members, as it already
+  was above 8 MB.
 - Go to Definition on a name without a definition (`definitionFallback`) lists members declared in
   macro bodies, and files that define the type first.
 - Clear Cache also works while the server is not running. Rebuild Index starts a stopped server.
@@ -64,9 +69,10 @@ The complete list (cause, fix, test) is in `PROGRESS.md`.
 
 ### Performance
 - The index is built from a shortened text (no comments, tables and plain statements).
-  First index about 30 % faster (55 → 39 s for 487 MB; FSP sources 15 → 5 s). RAM and cache size are
-  not higher than in v0.2.0 on the same symbols; the cache loads a third faster.
+  First index about a third faster (63 → 36 s for 487 MB; FSP sources 15 → 6 s). RAM and cache size are
+  not higher than in v0.2.0 on the same symbols (median); the cache loads in about 0.5 s instead of 0.9 s.
 - F12 inside open headers of tens of MB: 14 ms instead of 107 ms (median).
+- The first F12 after opening a header of 2 to 8 MB takes 0.1-0.2 s instead of 1-3 s.
 
 ## [0.2.0] - 2026-12-15
 

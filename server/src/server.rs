@@ -392,10 +392,7 @@ impl Server {
                 };
                 let uri = p.text_document.uri.as_str().to_string();
                 let key = self.docs.get(&uri).and_then(|d| d.key.clone());
-                let Some(an) = self
-                    .docs
-                    .analysis(&uri, &mut self.parsers, &self.shared.opts)
-                else {
+                let Some(an) = self.analysis(&uri) else {
                     return self.respond(id, Value::Null);
                 };
                 let ix = self.shared.read();
@@ -533,8 +530,7 @@ impl Server {
                 let key = uri_to_path(uri).map(|p| path_key(&p));
                 // The document of the item itself, when open.
                 let doc = self
-                    .docs
-                    .analysis(uri, &mut self.parsers, &self.shared.opts)
+                    .analysis(uri)
                     .filter(|a| a.symbols.is_some())
                     .map(|analysis| LiveDoc {
                         key: key.clone().unwrap_or_default(),
@@ -633,6 +629,12 @@ impl Server {
         )
     }
 
+    fn analysis(&mut self, uri: &str) -> Option<Arc<Analysis>> {
+        let indexed = self.docs.use_index(uri, &self.shared.read());
+        self.docs
+            .analysis(uri, indexed, &mut self.parsers, &self.shared.opts)
+    }
+
     /// Analysis of the document, and of the other live documents that
     /// contain the word at `pos`.
     fn analysis_at(
@@ -640,9 +642,7 @@ impl Server {
         uri: &str,
         pos: lsp_types::Position,
     ) -> Option<(Arc<Analysis>, Vec<LiveDoc>)> {
-        let an = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)?;
+        let an = self.analysis(uri)?;
         let doc = self.docs.get(uri)?;
         let text = doc.text.clone();
         let word = crate::text::word_at(text.as_bytes(), doc.offset(pos));
@@ -939,9 +939,7 @@ impl Server {
         pos: lsp_types::Position,
         include_declaration: bool,
     ) -> Option<RefJob> {
-        let an = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)?;
+        let an = self.analysis(uri)?;
         let doc = self.docs.get(uri)?;
         let offset = doc.offset(pos);
         // As written, not neutralized: macros can be searched as well.

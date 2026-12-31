@@ -82,8 +82,10 @@ pub struct Analysis {
     /// Chunk starts for big documents.
     pub boundaries: Vec<usize>,
     /// Symbols of the live text (documents up to `LIVE_SYMBOLS_LIMIT` that
-    /// can be parsed).
+    /// can be parsed). `None`: the index is asked.
     pub symbols: Option<FileSymbols>,
+    /// Made without symbols because the index has them.
+    indexed: bool,
     pub includes: Vec<Range<usize>>,
 }
 
@@ -92,12 +94,13 @@ impl Analysis {
         text: &str,
         version: i32,
         lang: Lang,
+        indexed: bool,
         parsers: &mut Parsers,
         opts: &ExtractOptions,
     ) -> Analysis {
         let mut buf = text.as_bytes().to_vec();
         let cancel = AtomicBool::new(false);
-        if buf.len() <= LIVE_SYMBOLS_LIMIT {
+        if buf.len() <= LIVE_SYMBOLS_LIMIT && !indexed {
             let e = extract::extract_with(&mut buf, lang, parsers, opts, &cancel, false, true);
             let li = LineIndex::new(&buf);
             return Analysis {
@@ -108,6 +111,7 @@ impl Analysis {
                 boundaries: e.boundaries,
                 // If the parser gave up, the index knows as much or more.
                 symbols: (!e.incomplete).then_some(e.symbols),
+                indexed,
                 includes: e.includes,
                 buf,
             };
@@ -121,6 +125,7 @@ impl Analysis {
             tree: None,
             boundaries: p.boundaries,
             symbols: None,
+            indexed,
             includes: p.includes,
             buf,
         }
@@ -232,6 +237,13 @@ impl Doc {
         self.analysis = None;
     }
 
+    /// Whether what the index has is the text as it is now; `None`: the
+    /// index does not have the document.
+    fn is_indexed(&self, ix: &Index) -> Option<bool> {
+        let f = ix.file(ix.file_id(self.key.as_deref()?)?)?;
+        Some(!self.dirty && f.size == self.text.len() as u64)
+    }
+
     pub fn offset(&self, pos: Position) -> usize {
         offset_at(&self.text, pos)
     }
@@ -303,10 +315,7 @@ impl Docs {
             .docs
             .values()
             .filter(|d| Some(d.uri.as_str()) != except && d.text.len() <= LIVE_SYMBOLS_LIMIT)
-            .filter(|d| {
-                let rec = d.key.as_deref().and_then(|k| ix.file(ix.file_id(k)?));
-                rec.map_or(outside, |r| d.dirty || r.size != d.text.len() as u64)
-            })
+            .filter(|d| d.is_indexed(ix).map_or(outside, |same| !same))
             .filter(|d| {
                 let text = d.text.as_bytes();
                 words
@@ -319,17 +328,26 @@ impl Docs {
         uris.truncate(MAX_LIVE);
         uris.into_iter()
             .filter_map(|uri| {
-                let analysis = self.analysis(&uri, parsers, opts)?;
+                let analysis = self.analysis(&uri, false, parsers, opts)?;
                 let key = self.get(&uri)?.key.clone().unwrap_or_default();
                 Some(LiveDoc { key, uri, analysis })
             })
             .collect()
     }
 
-    /// Analysis of the current version of a document (cached).
+    /// Whether the symbols of a document should come from the index: it is
+    /// big (all of its text takes 0.3 s per MB) and just as it was indexed.
+    pub fn use_index(&self, uri: &str, ix: &Index) -> bool {
+        self.get(uri)
+            .is_some_and(|d| d.text.len() > CHUNK_THRESHOLD && d.is_indexed(ix) == Some(true))
+    }
+
+    /// Analysis of the current version of a document (cached). `indexed`:
+    /// see `use_index`.
     pub fn analysis(
         &mut self,
         uri: &str,
+        indexed: bool,
         parsers: &mut Parsers,
         opts: &ExtractOptions,
     ) -> Option<Arc<Analysis>> {
@@ -338,11 +356,13 @@ impl Docs {
         let d = self.docs.get_mut(uri)?;
         d.last_used = tick;
         if let Some(a) = &d.analysis {
-            if a.version == d.version {
+            if a.version == d.version && (!a.indexed || indexed) {
                 return Some(a.clone());
             }
         }
-        let a = Arc::new(Analysis::build(&d.text, d.version, d.lang, parsers, opts));
+        let a = Arc::new(Analysis::build(
+            &d.text, d.version, d.lang, indexed, parsers, opts,
+        ));
         d.analysis = Some(a.clone());
         // Keep only the most recently used analyses.
         let mut with: Vec<(u64, String)> = self
@@ -413,7 +433,7 @@ mod tests {
         for i in 0..6 {
             let u = format!("file:///d{i}.c");
             docs.open(u.clone(), "int x;".into(), 1);
-            assert!(docs.analysis(&u, &mut p, &o).unwrap().tree.is_some());
+            assert!(docs.analysis(&u, false, &mut p, &o).unwrap().tree.is_some());
         }
         assert_eq!(
             docs.docs.values().filter(|d| d.analysis.is_some()).count(),

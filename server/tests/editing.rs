@@ -200,3 +200,88 @@ fn byte_order_marks() {
         l.shutdown();
     }
 }
+
+/// A header of more than 2 MB: as long as it is what was indexed, its symbols
+/// come from the index; the answers must be the same as from its text.
+#[test]
+fn big_open_headers() {
+    let unit = |i: usize| {
+        format!(
+            "typedef struct st_u{i} {{ union {{ unsigned long LONG; struct {{ unsigned long EN{i}:1; }} BIT; }} CTRL; }} u{i}_t; /**< unit {i} */\n\
+             #define U{i} (*(volatile u{i}_t *)0x{i:08X})\n"
+        )
+    };
+    let big: String = (0..14_000).map(unit).collect();
+    assert!(big.len() > 2 << 20 && big.len() < 8 << 20);
+    let last = "static inline void use(void) { U13000.CTRL.BIT.EN13000 = 1; }\n";
+    let f = Fixture::with(&[("big.h", &format!("{big}{last}")), ("other.h", "int o;\n")]);
+    let mut l = f.server(json!({}));
+    l.open("big.h");
+    let uri = l.uri("big.h");
+    let check = |l: &mut Lsp, moved: u32| {
+        let line = 28_000 + moved;
+        let mut ask = |method: &str, line: u32, col: usize| {
+            l.request(
+                method,
+                json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": col},
+                       "context": {"includeDeclaration": true}}),
+            )
+        };
+        let start = |v: &Value| {
+            assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+            v[0]["range"]["start"]["line"].as_u64().unwrap() as u32
+        };
+        let at = |s: &str| last.find(s).unwrap();
+        let d = ask("textDocument/definition", line, at("U13000"));
+        assert_eq!(start(&d), 26_001 + moved);
+        let d = ask("textDocument/definition", line, at("EN13000"));
+        assert_eq!(start(&d), 26_000 + moved);
+        let h = ask("textDocument/hover", line, at("U13000"));
+        assert!(h.to_string().contains("#define U13000 "), "{h}");
+        let r = ask("textDocument/references", line, at("EN13000"));
+        let lines: Vec<_> = r
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["range"]["start"]["line"].as_u64())
+            .collect();
+        assert_eq!(lines, [Some(26_000 + moved as u64), Some(line as u64)]);
+        let o = l.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(o
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "u5_t" && s["selectionRange"]["start"]["line"] == 10 + moved));
+    };
+    check(&mut l, 0);
+    insert_top(&mut l, "big.h", 2, "\n\n\n");
+    check(&mut l, 3);
+    l.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    // Gone from the index while it is open: its own text is enough.
+    l.open("big.h");
+    check(&mut l, 0);
+    std::fs::remove_file(f.root.join("big.h")).unwrap();
+    l.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": uri, "type": 3}]}),
+    );
+    let gone = |l: &mut Lsp| {
+        let r = l.request("workspace/symbol", json!({"query": "u77_t"}));
+        r.as_array().is_none_or(Vec::is_empty)
+    };
+    for _ in 0..200 {
+        if gone(&mut l) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(gone(&mut l));
+    check(&mut l, 0);
+    l.shutdown();
+}

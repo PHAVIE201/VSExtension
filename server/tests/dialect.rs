@@ -63,6 +63,14 @@ struct Syms(Vec<S>);
 
 impl Syms {
     fn with(src: &str, lang: Lang, extra: &[&str]) -> Syms {
+        let v = Syms::small(src, lang, extra);
+        // Files of more than 2 MB are parsed in parts, without directives.
+        let big = format!("{src}{}", " ".repeat(2 << 20));
+        assert_eq!(v.0, Syms::small(&big, lang, extra).0, "big: {src}");
+        v
+    }
+
+    fn small(src: &str, lang: Lang, extra: &[&str]) -> Syms {
         let extra: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
         let opts = ExtractOptions {
             keywords: KeywordSet::new(&extra, true),
@@ -269,7 +277,8 @@ fn bare_macro_before_any_declaration() {
     ] {
         for (what, decl, wanted) in DECLS {
             let src = format!("{prefix}{decl}int after;\n");
-            let v = Syms::c(&src);
+            // (Too many for the check with 2 MB each; see the next test.)
+            let v = Syms::small(&src, Lang::C, &[]);
             for (name, kind, def) in *wanted {
                 assert!(
                     v.has(name, *kind, *def),

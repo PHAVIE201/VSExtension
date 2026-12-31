@@ -540,14 +540,16 @@ pub fn macro_param(raw: &[u8], at: usize, name: &[u8]) -> Option<(usize, std::op
             .position(is_eol)
             .map_or(raw.len(), |p| i + p)
     };
-    let mut end = line_end(params.end);
-    while raw[..end].trim_ascii_end().ends_with(b"\\") && end < raw.len() {
+    let mut line = params.end;
+    let mut end = line_end(line);
+    while raw[line..end].trim_ascii_end().ends_with(b"\\") && end < raw.len() {
         let eol = if raw[end..].starts_with(b"\r\n") {
             2
         } else {
             1
         };
-        end = line_end(end + eol);
+        line = end + eol;
+        end = line_end(line);
     }
     (at < end).then_some((param, d.start..end))
 }
@@ -664,6 +666,24 @@ fn find_local_in<'t>(path: &[Node<'t>], pos: usize, src: &[u8], name: &[u8]) -> 
                             scan_decl(e, src, name, pos, &mut best);
                         }
                     }
+                }
+            }
+            // A prototype or a function pointer: the scope is the list. (The
+            // parameters of a function are visible in all of it, see below.)
+            "parameter_list" => {
+                let outer = path[..k].iter().rev().find(|n| {
+                    matches!(
+                        n.kind(),
+                        "parameter_list"
+                            | "compound_statement"
+                            | "function_definition"
+                            | "lambda_expression"
+                    )
+                });
+                if outer.is_none_or(|n| n.kind() == "parameter_list") {
+                    scan_params(p, src, name, pos, &mut best);
+                    // `struct conn *conn  LOCK_PARAM`: a macro at the end.
+                    best = best.filter(|(_, decl)| !decl.has_error());
                 }
             }
             "function_definition" | "lambda_expression" => {

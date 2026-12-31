@@ -12,7 +12,8 @@ Development log: decisions, measurements and review notes. Newest version first.
 | 3. Features (trailing doc comments, member chains, `preferPaths`) | ✅ done |
 | 4. Optimization (v0.2.0 vs v1.0.0) | ✅ done |
 | 5. Hardening | ✅ done |
-| 6. Final review, release docs, PR | ⏳ next |
+| 6. Final review, release docs | ✅ done |
+| Release: PR to `main` (merge and tag: by the owner) | see "Release" below |
 
 ### Task 1: macros that break the parse
 Root cause: tree-sitter sees the text before preprocessing. `FSP_HEADER` alone on a line is read as
@@ -81,7 +82,7 @@ is checked again when workspace folders change. Tests: 7 unit tests in `storage.
 
 **c)** `scripts/check_rule_zero.py` runs in CI on both systems. File system calls are checked against
 a list of allowed ones, so an unknown call fails, too; new dependencies fail until they are added to
-the list. `--self-test` proves that 43 kinds of violations are found.
+the list. `--self-test` proves that 46 kinds of violations are found.
 
 **d)** `client/test/e2e` starts a real VS Code (Linux: stable and 1.82.0; Windows: stable) with the
 packaged extension on a throw-away workspace with `.git`, `.vscode`, hidden, ignored, read-only and
@@ -162,6 +163,10 @@ time stamp changes.
 | 54 | The outline of such a file may exceed the nesting that a JSON reader accepts | the outline nested without a limit | at most 32 levels (`features.rs`) | same test |
 | 55 | A file with very deeply nested `struct` in a function body takes 30 s to index (0.3 MB, 20,000 levels) | as bug 53, in the walk over function bodies | the kinds of the nodes around the current one are kept (`extract.rs`) | `hardening.rs` (`endless_nesting`) |
 | 56 | An open file whose content is no code can block the server for 30 s after every change (v0.2.0 too) | the error recovery of tree-sitter takes quadratic time or worse on some garbage; the limit was made for the background index | 5 s for open documents, which then use what the index knows | `hardening.rs` (`requests_in_text_that_is_no_code`) |
+| 57 | References of a macro parameter also list the same name in the code after the macro, if the last line of the macro ends with `\` and an empty line follows | the search for the end of the directive looked at the last character of all text before it, not of the line | only the line itself counts (`macro_param` in `resolve.rs`) | `scopes.rs` (`macro_parameters`) |
+| 58 | F12 on a parameter of a prototype or function pointer (`int f(int key);`) jumps to an unrelated global `key` of another file (v0.2.0 too); hover and references likewise | only parameters of function definitions were known as local names | the parameter list is a scope of its own (`find_local_in` in `resolve.rs`). Open: prototypes inside a function body are still looked up as before | `scopes.rs` (`parameters_of_prototypes`) |
+| 59 | Files above 2 MB lose the first enum constant after `#else` if the constant before it has no comma | such files are parsed in parts, for which `#if` lines are blanked: `TWO = 2` and `ONE = 3` became neighbours | a comma in place of the `#` (`dialect.rs`) | `tests/dialect.rs`: every snippet is now also checked in a file of more than 2 MB |
+| 60 | The first request after opening a header of 2-8 MB blocks the server for 1-3 s (v0.2.0 too) | the whole text was parsed again although the index has its symbols | the symbols come from the index as long as the text is what was indexed; only the part around the cursor is parsed (`docs.rs`) | `editing.rs` (`big_open_headers`) |
 
 Checked and found right: no deadlock between the locks (always filter, then index), the cache is
 replaced in one step, Rust opens files on Windows so that others can write, rename and delete them.
@@ -228,48 +233,54 @@ FreeRTOS -90/+6 (junk from assembler sources of the PIC and SDCC ports), CMSIS 5
 -35/+13, zlib -0/+1, Lua, coreutils, CppUTest no difference. What is left is in code that the parser
 cannot read in either form. All snippets of `tests/dialect.rs` run in both forms.
 
-Dropped, no gain worth the risk: more threads by default, a memory-mapped cache (needs unsafe code and
-keeps the file open), compressing the cache (slower start), reusing the old tree while typing.
-
 `scripts/bench.py`, same machine (Linux VM, 4 vCPU, 2 indexing threads), 3 runs each in turn, median.
 Generated repositories of 5,000 files and 487 MB, without and with 1.1 M call sites:
 
 | Metric | v0.2.0 | v1.0.0 | with calls v0.2.0 | v1.0.0 |
 |---|---|---|---|---|
-| First index | 55.3 s | 38.7 s | 55.3 s | 38.6 s |
-| CPU time of the index | 111.8 s | 77.4 s | 112.6 s | 77.5 s |
-| Peak RSS | 322 MB | 304 MB | 323 MB | 310 MB |
+| First index | 63.2 s | 35.9 s | 58.9 s | 42.7 s |
+| CPU time of the index | 123.5 s | 71.6 s | 115.6 s | 85.7 s |
+| Peak RSS | 323 MB | 300 MB | 312 MB | 309 MB |
 | Idle RSS | 283 MB | 280 MB | 305 MB | 303 MB |
 | Idle RSS after cache load | 260 MB | 258 MB | 283 MB | 281 MB |
 | RSS after the query runs | 303 MB | 301 MB | 326 MB | 325 MB |
 | Cache file | 190.1 MB | 190.1 MB | 208.5 MB | 208.5 MB |
-| Cache load | 852 ms | 504 ms | 736 ms | 480 ms |
-| Definition p50 / p95 / max | 0.53 / 36.3 / 115 ms | 0.55 / 36.6 / 112 ms | 0.46 / 34.8 / 115 ms | 0.51 / 33.9 / 105 ms |
-| Hover p95 | 36.8 ms | 36.5 ms | 32.7 ms | 33.9 ms |
-| Call hierarchy p95 | 9.0 ms | 8.9 ms | 6.5 ms | 6.9 ms |
-| Workspace symbol | 117 ms | 118 ms | 127 ms | 127 ms |
+| Cache load | 913 ms | 477 ms | 864 ms | 508 ms |
+| Definition p50 / p95 / max | 0.56 / 37.2 / 124 ms | 0.52 / 36.1 / 120 ms | 0.54 / 36.6 / 109 ms | 0.55 / 37.4 / 113 ms |
+| Hover p95 | 38.4 ms | 38.4 ms | 36.0 ms | 37.5 ms |
+| Call hierarchy p95 | 10.0 ms | 10.0 ms | 7.2 ms | 7.0 ms |
+| Workspace symbol | 134 ms | 117 ms | 127 ms | 138 ms |
 | Idle CPU | 0 % | 0 % | 0 % | 0 % |
 | Symbols | 7,492,110 | the same | 7,374,848 | the same |
 
-The machine was slower than when v0.2.0 was released (55 s instead of 50 s); both versions ran in turn
-on it. Differences of 1-3 ms in the p95 values are noise.
+These are the runs of the final code. The speed of the shared machine changes: single runs of the first
+index took 50-71 s with v0.2.0 and 34-46 s with v1.0.0. Two earlier rounds with nearly the same code gave
+52.7 -> 32.4 s and 55.3 -> 38.7 s. Differences of 1-3 ms in the p95 values are noise.
 
 Real code, `ra/fsp` of FSP (3,817 files, 166 MB), 3 runs each, median:
 
 | Metric | v0.2.0 | v1.0.0 |
 |---|---|---|
-| First index | 14.7 s | 5.3 s |
-| Peak / idle RSS | 188 / 135 MB | 170 / 115 MB |
+| First index | 15.3 s | 6.1 s |
+| Peak RSS | 192 MB | 172 MB |
+| Idle RSS after the first index, all 9 runs of three rounds | 135 MB (always) | 58-170 MB, median 114 |
 | Idle RSS after cache load | 38 MB | 39 MB |
 | Cache file | 24.9 MB | 25.0 MB |
-| Definition p95 / max | 12.5 / 56 ms | 6.8 / 35 ms |
-| Hover p95 | 9.2 ms | 2.3 ms |
-| Call hierarchy p95 | 9.6 ms | 1.8 ms |
+| Definition p95 / max | 13.7 / 59 ms | 8.2 / 37 ms |
+| Hover p95 | 9.4 ms | 2.7 ms |
+| Call hierarchy p95 | 10.7 ms | 2.4 ms |
+
+The idle RSS after the first index depends on whether the C library gives freed memory back to the
+system; in 1 of 9 runs it kept 170 MB, more than v0.2.0. Asking for it (`malloc_trim`) needs unsafe code.
+After the next start the index comes from the cache, without this difference.
 
 The cache (+0.4 %) and the RAM after a cache load (+1 MB) are slightly higher on this code, because
 v1.0.0 stores names that v0.2.0 lost. On the generated code, where both find the same names, they are
 equal or lower.
 
+- First request after opening a register header (bug 60, one run), v0.2.0 / v1.0.0: 1 MB 0.34 / 0.33 s,
+  1.9 MB 0.64 / 0.62 s, 3 MB 1.18 / 0.08 s, 7.5 MB 2.76 / 0.15 s, 20 MB 0.26 / 0.28 s; the next one takes
+  less than 10 ms. After every change of the text it is 0.3 s per MB again (up to 8 MB), as in v0.2.0.
 - One open header of 20 MB (`iodefine` style): definition p50 107 → 14 ms, p95 298 → 105 ms; hover
   p50 104 → 9 ms, p95 128 → 19 ms; RSS 94 → 73 MB. The p95 above 50 ms is the first request after
   opening the file, which reads its 20 MB once.
@@ -283,7 +294,7 @@ equal or lower.
 |---|---|
 | Files cut off at every kind of place; random damage, binary data, invalid UTF-8 | no crash; intact files keep right positions |
 | LF, CRLF, CR only | the same symbols at the same lines (BOM and UTF-16: Task 2) |
-| 24 kinds of nesting, 30,000 levels deep, many never closed | indexed; every request answered in less than 1 s (release build). Bugs 53 and 54 were found here |
+| 26 kinds of nesting, 30,000 levels deep, many never closed | indexed; every request answered in less than 1 s (release build). Bugs 53 and 54 were found here |
 | A line of 3 MB, a header of 30,000 structs, a file above `maxFileSizeMB` | right positions; the too large file is skipped |
 | Damaged, cut off or old cache (each part of the file) | rebuilt silently, right answers, a valid file afterwards |
 | Storage that is a file, or a folder in place of the cache file | no cache, everything else works, nothing removed |
@@ -298,6 +309,36 @@ the real ones. Bug 55 was found this way.
 By hand on Linux: a storage of 1 MB on a full disk (index works, no cache, the temporary file is
 removed; an existing good cache is still loaded), and the real cache of v0.2.0 (replaced silently by
 one of nearly the same size). `tests/safety.rs` renames and deletes files while the index runs.
+
+### Task 6: final review
+All of `server/src`, `client/src`, the scripts, the workflows and the end-to-end tests were read again,
+Rule Zero first. No violation in the code. Found and fixed:
+- `check_rule_zero.py` only looked at `[dependencies]` in `Cargo.toml`; a dependency under
+  `[dependencies.x]`, `[target.'cfg(..)'.dependencies]` or `[build-dependencies]` was not checked. None
+  existed.
+- Bugs 55-60 in the table above.
+- Possible overflow or panic on odd input (never seen in use): values of enum constants near 2^127 in the
+  hover, a document URI with a non-ASCII character among its first 8 bytes.
+- This file said that some optimizations had been tried and dropped. That was wrong, they had never been
+  tried; the paragraph is gone.
+
+Check of bug 60 (symbols from the index, text parsed in parts): with the limit of 2 MB set to 1 byte, so
+that every open file is treated like a big one, the comparison with clang gives as many right answers for
+its 86,807 requests as before, and the only tests that fail are the two that look at the nested outline.
+
+Repeated on the final code: all tests, `scripts/accuracy.py`, `dump --check`, the comparison with clang,
+`scripts/check_features.py` and the end-to-end tests. The numbers above did not change, except that hover
+is empty less often (bug 58).
+
+### Release
+Version 1.0.0 in `client/package.json`, `client/package-lock.json`, `server/Cargo.toml`, `Cargo.lock`.
+Merging the PR into `main` lets `release.yml` build both VSIX and create the tag `v1.0.0`.
+
+Not tested, or only in part:
+- Windows only on the CI machines (unit and integration tests, end-to-end tests in VS Code stable); not
+  over Remote-SSH, not on a real firmware repository, no benchmark. All measurements are from Linux.
+- Full disk: by hand on Linux only. Network drives, folders with junctions: not at all.
+- The change of size and time when the clock of the file system is coarser than a second: not at all.
 
 ## v0.2.0
 

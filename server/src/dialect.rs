@@ -2055,12 +2055,17 @@ impl<'a> Pass<'a> {
         let kind = directive_kind(name);
         let end = directive_end(t, after);
         self.macros_before_directive(i, end);
+        // Without the directives `A = 1` and the `A = 2` of the other branch
+        // are neighbours.
+        let mut comma = false;
         if self.ctx() == Ctx::Enum
             && self.nest == 0
             && matches!(kind, Dir::Else | Dir::Endif)
             && self.conds.last().is_some_and(|c| !c.split)
         {
             // The last enumerator of a branch needs no comma.
+            comma =
+                self.chunk > 0 && !self.stmt.is_empty() && t.get(skip_ws(t, end)) != Some(&b',');
             self.end_stmt(End::Semi, i);
         }
         let inside = !self.stmt.is_empty()
@@ -2128,6 +2133,9 @@ impl<'a> Pass<'a> {
                 if self.chunk > 0 {
                     self.blank(i..end);
                 }
+                if comma {
+                    self.out.edits.push(Edit::Put(i, b","));
+                }
                 if self.budget > 0 {
                     let b = self.look_over(end);
                     if (!b.balanced || self.starts_with_else(end)) && b.end < t.len() {
@@ -2150,6 +2158,9 @@ impl<'a> Pass<'a> {
                     && c.id == self.stack.last().map_or(0, |f| f.id);
                 if self.chunk > 0 || c.split {
                     self.blank(i..end);
+                    if comma {
+                        self.out.edits.push(Edit::Put(i, b","));
+                    }
                 } else if !same && !c.later {
                     self.blank(c.line);
                     self.blank(i..end);
