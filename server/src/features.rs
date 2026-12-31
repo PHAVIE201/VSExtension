@@ -83,6 +83,8 @@ pub fn document_symbols(an: &Analysis, ix: &Index, doc_key: Option<&str>) -> Vec
     out
 }
 
+const OUTLINE_DEPTH: usize = 32;
+
 #[allow(deprecated)]
 fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
     // Call sites, types local to a function and the secondary arguments of
@@ -158,12 +160,13 @@ fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
             end: s.full_end,
             children: Vec::new(),
         };
-        // Pop items that do not strictly contain this one.
+        // Pop items that do not strictly contain this one. (Nor nest without
+        // end: what reads the answer may be recursive.)
         while let Some(top) = stack.last() {
             let contains = top.start <= item.start
                 && item.end <= top.end
                 && (top.start, top.end) != (item.start, item.end);
-            if contains {
+            if contains && stack.len() < OUTLINE_DEPTH {
                 break;
             }
             let Some(done) = stack.pop() else { break };

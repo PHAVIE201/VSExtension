@@ -96,6 +96,7 @@ pub struct Cand<'a> {
     pub len: u32,
     pub kind: SymKind,
     pub def: bool,
+    /// For a macro the members its value selects, see `hint`.
     pub container: &'a [u8],
     pub ty: &'a [u8],
     pub tier: u8,
@@ -585,21 +586,60 @@ fn is_external(decl: Node, name: Node) -> bool {
 }
 
 /// Find the local declaration (variable, parameter) that `ident` refers to.
-pub fn find_local<'t>(ident: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
-    find_local_at(ident.parent()?, ident.start_byte(), src, name)
+pub fn find_local<'t>(
+    root: Node<'t>,
+    ident: Node<'t>,
+    src: &[u8],
+    name: &[u8],
+) -> Option<Local<'t>> {
+    let mut path = path_to(root, ident);
+    path.pop();
+    find_local_in(&path, ident.start_byte(), src, name)
 }
 
 /// Same for the byte offset `pos` inside `node`.
-pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
-    let mut cur = Some(node);
-    while let Some(p) = cur {
+pub fn find_local_at<'t>(
+    root: Node<'t>,
+    node: Node<'t>,
+    pos: usize,
+    src: &[u8],
+    name: &[u8],
+) -> Option<Local<'t>> {
+    find_local_in(&path_to(root, node), pos, src, name)
+}
+
+/// The nodes from `root` to `node`, both included. (`Node::parent` starts at
+/// the root every time, which takes minutes in very deep nesting.)
+fn path_to<'t>(root: Node<'t>, node: Node<'t>) -> Vec<Node<'t>> {
+    let mut path = vec![root];
+    let mut cur = root;
+    while cur != node {
+        match cur.child_with_descendant(node) {
+            Some(c) => cur = c,
+            None => break,
+        }
+        path.push(cur);
+    }
+    path
+}
+
+fn find_local_in<'t>(path: &[Node<'t>], pos: usize, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
+    // Blocks further inside are in a function.
+    let function = path
+        .iter()
+        .position(|p| matches!(p.kind(), "compound_statement" | "function_definition"));
+    for (k, &p) in path.iter().enumerate().rev() {
         let mut best = None;
         match p.kind() {
             "compound_statement" => {
                 scan_block(p, src, name, pos, &mut best, 0);
                 if best.is_none() {
-                    if let Some(l) = macro_header_arg(p, src, name) {
-                        return Some(l);
+                    let parent = k.checked_sub(1).map(|k| path[k]);
+                    let l = parent.and_then(|q| {
+                        macro_header_arg(p, q, function.is_some_and(|f| f < k), src, name)
+                    });
+                    if l.is_some() {
+                        return l;
                     }
                 }
             }
@@ -650,7 +690,6 @@ pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) ->
                 external: is_external(decl, name),
             });
         }
-        cur = p.parent();
     }
     None
 }
@@ -681,28 +720,22 @@ fn scan_params<'t>(list: Node<'t>, src: &[u8], name: &[u8], pos: usize, best: &m
     }
 }
 
-fn in_function(block: Node) -> bool {
-    let mut cur = block.parent();
-    while let Some(p) = cur {
-        if matches!(p.kind(), "compound_statement" | "function_definition") {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
-}
-
 /// `TASK_FUNCTION(task, args) { use(args); }`: the argument `name` of the
 /// macro in front of the block `body`, which stands for a function.
-fn macro_header_arg<'t>(body: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
-    let parent = body.parent()?;
+fn macro_header_arg<'t>(
+    body: Node<'t>,
+    parent: Node<'t>,
+    in_function: bool,
+    src: &[u8],
+    name: &[u8],
+) -> Option<Local<'t>> {
     let header = match parent.kind() {
         // The parser takes the arguments for the declarator or parameters.
         "function_definition" => parent
             .child_by_field_name("declarator")
             .filter(|_| parent.child_by_field_name("type").is_none())?
             .child_by_field_name("parameters")?,
-        _ if !in_function(body) => {
+        _ if !in_function => {
             let mut prev = body.prev_named_sibling()?;
             while prev.kind() == "comment" {
                 prev = prev.prev_named_sibling()?;
@@ -932,14 +965,14 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
     // Macro whose argument the cursor is on (`RUN_TEST_GROUP(G)`).
     let mut invoker: Option<Vec<u8>> = None;
     if let Some((tref, base)) = an.tree_at(offset, parsers, opts) {
-        let tree = tref.get();
+        let root = tref.get().root_node();
         let chunk = &src[base..];
-        let node = tree
-            .root_node()
-            .descendant_for_byte_range(word.start - base, word.end - base);
+        let node = root.descendant_for_byte_range(word.start - base, word.end - base);
         if src[word.clone()] != *name {
             // Neutralized token: no syntax, but the scope is known.
-            if let Some(l) = node.and_then(|n| find_local_at(n, word.start - base, chunk, name)) {
+            if let Some(l) =
+                node.and_then(|n| find_local_at(root, n, word.start - base, chunk, name))
+            {
                 let local = l.outcome(base);
                 if !l.external {
                     return local;
@@ -951,7 +984,7 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
         {
             match node.kind() {
                 "identifier" => {
-                    if let Some(l) = find_local(node, chunk, name) {
+                    if let Some(l) = find_local(root, node, chunk, name) {
                         let local = l.outcome(base);
                         if !l.external {
                             return local;
@@ -971,7 +1004,7 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
                     ctx = Ctx::Field;
                     containers = node.parent().and_then(|p| match p.kind() {
                         "field_expression" => {
-                            expr_containers(&r, p.child_by_field_name("argument")?, chunk, 0)
+                            expr_containers(&r, root, p.child_by_field_name("argument")?, chunk, 0)
                         }
                         "field_designator" => designator_containers(&r, p, chunk, 0),
                         _ => None,
@@ -982,7 +1015,9 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
                     let tag = node.parent().is_some_and(|p| {
                         p.kind().ends_with("_specifier") && p.kind() != "macro_type_specifier"
                     });
-                    if let Some(l) = find_local(node, chunk, name).filter(|l| !tag && !l.external) {
+                    if let Some(l) =
+                        find_local(root, node, chunk, name).filter(|l| !tag && !l.external)
+                    {
                         return l.outcome(base);
                     }
                     ctx = match node.parent().map(|p| p.kind()) {
@@ -994,7 +1029,7 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
                     };
                 }
                 "statement_identifier" => {
-                    if let Some(l) = find_label(node, chunk, name) {
+                    if let Some(l) = find_label(root, node, chunk, name) {
                         let stmt = l.parent().unwrap_or(l);
                         return Outcome::Local {
                             name: base + l.start_byte(),
@@ -1072,11 +1107,10 @@ fn textual_context(src: &[u8], start: usize) -> Ctx {
     Ctx::Plain
 }
 
-fn find_label<'t>(node: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
-    let mut f = node;
-    while f.kind() != "function_definition" {
-        f = f.parent()?;
-    }
+fn find_label<'t>(root: Node<'t>, node: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
+    let f = path_to(root, node)
+        .into_iter()
+        .rfind(|f| f.kind() == "function_definition")?;
     let body = f.child_by_field_name("body")?;
     let mut stack = vec![body];
     let mut steps = 0;
@@ -1098,15 +1132,15 @@ fn find_label<'t>(node: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
 }
 
 /// Container names (struct/union types) of the value of expression `e`.
-fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Types> {
+fn expr_containers(r: &Resolver, root: Node, e: Node, src: &[u8], depth: usize) -> Option<Types> {
     if depth > 16 {
         return None;
     }
-    let sub = |e: Node| expr_containers(r, e, src, depth + 1);
+    let sub = |e: Node| expr_containers(r, root, e, src, depth + 1);
     let set = match e.kind() {
         "identifier" => {
             let name = text(src, e);
-            if let Some(l) = find_local(e, src, name) {
+            if let Some(l) = find_local(root, e, src, name) {
                 return decl_type(l.decl, src).map(|t| r.equivalents(t));
             }
             r.value_types(name, 0)
@@ -1120,7 +1154,7 @@ fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Ty
         // returns, which is also the type of its declaration.
         "call_expression" => {
             let f = e.child_by_field_name("function")?;
-            if f.kind() != "identifier" || find_local(f, src, text(src, f)).is_some() {
+            if f.kind() != "identifier" || find_local(root, f, src, text(src, f)).is_some() {
                 return sub(f);
             }
             let args = e.child_by_field_name("arguments");
@@ -1214,7 +1248,10 @@ pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode, members: bool) -> Ve
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for c in cands {
-        let group: &[u8] = if members { c.container } else { b"" };
+        let group: &[u8] = match members && !c.kind.is_macro() {
+            true => c.container,
+            false => b"",
+        };
         match best.iter().find(|b| b.0 == group) {
             Some(b) if b.1 != c.priority() => continue,
             Some(_) => {}

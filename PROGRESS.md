@@ -10,9 +10,9 @@ Development log: decisions, measurements and review notes. Newest version first.
 | 1. Bare macros lose the next declaration | ✅ done |
 | 2. Bug hunt | ✅ done |
 | 3. Features (trailing doc comments, member chains, `preferPaths`) | ✅ done |
-| 4. Optimization (v0.2.0 vs v1.0.0) | ⏳ next |
-| 5. Hardening | – |
-| 6. Final review, release docs, PR | – |
+| 4. Optimization (v0.2.0 vs v1.0.0) | ✅ done |
+| 5. Hardening | ✅ done |
+| 6. Final review, release docs, PR | ⏳ next |
 
 ### Task 1: macros that break the parse
 Root cause: tree-sitter sees the text before preprocessing. `FSP_HEADER` alone on a line is read as
@@ -150,6 +150,11 @@ installer had dropped the bit. That is a write outside `storageUri`; now the log
 | 47 | `static TASK_FUNCTION(task, arg) { }`: `task` missing, `arg` indexed as the function and as the caller of all calls inside; junk variable `PRIVILEGED_FUNCTION` | the parser reads the macro as a type | `dialect.rs`; arguments the body uses are parameters | `styles.rs`, `calls.rs` |
 | 48 | K&R functions that return a pointer: parameters not found | not in the grammar | `dialect.rs` | `styles.rs` |
 | 49 | Test and sample folders are not ranked last in workspace symbols | order not applied there | `features.rs` | `prefer.rs` |
+| 50 | Assembler functions (`#pragma inline_asm f`, `__ASM void f(void) { ... }`) disturb the code after them | the body is not C | `dialect.rs` blanks the body, the function stays | `dialect.rs` (`assembler_functions`) |
+| 51 | A function with `label:` directly before `#endif` is lost | a label needs a statement in C | `dialect.rs` | `dialect.rs` (`labels_before_directives`) |
+| 52 | F12 or fallback inside an open header of 20 MB takes 100-300 ms and blocks other requests | the whole text was scanned twice on the main thread | parse only the part around the cursor (16 KB), scan once | measured below |
+| 53 | F12 inside very deep nesting (4,000 levels, generated code) takes up to 7 s (v0.2.0 too) | walking to the parent node starts at the root every time (O(n^2)) | walk down once (`path_to` in `resolve.rs`) | `hardening.rs` (`requests_in_endless_nesting`) |
+| 54 | The outline of such a file may exceed the nesting that a JSON reader accepts | the outline nested without a limit | at most 32 levels (`features.rs`) | same test |
 
 Checked and found right: no deadlock between the locks (always filter, then index), the cache is
 replaced in one step, Rust opens files on Windows so that others can write, rename and delete them.
@@ -189,6 +194,97 @@ which one is active, the first is offered. Speed in this run, definition p95: FS
   symbols, references and call hierarchy. One preferred match = direct jump. A definition in the
   current file still wins, because it is what the compiler uses. The setting is not part of the cache
   key: changing it does not re-index (`tests/prefer.rs`).
+
+### Task 4: optimization
+First measurement after Task 3 (one run): better answers had a price, index +16 %, idle RAM +28 MB
+(member chains of register macros were stored as one new string each), cache +5 MB, cache load +60 %.
+All above the limits. Profile (`examples/profile.rs`, 12.7 MB of modules): parser 80 %, symbols 15 %,
+lexer 3 %, `dialect.rs` 3 %. A large part of the text never gives a symbol. Done:
+- `compact.rs`: the index parses a short form of the text, without comments, directives, initializers
+  of globals and statements that contain neither a call nor a type. Half of the text is left; modules
+  went from 5.5 to 11.2 MB/s, a 20 MB register header from 4.4 to 3.8 s. An open document is still
+  parsed as a whole, because every identifier in it can be asked for.
+- `extract.rs`: a macro chain such as `H0P0.R0.UINT32` is stored as two strings that repeat a lot
+  instead of one that does not.
+- `symbols.rs`: an own hash table for names (4 bytes per slot, 6 bits of the hash inside). Less memory,
+  and the cache loads about a third faster than in v0.2.0.
+- `resolve.rs`, `features.rs`: open headers of tens of MB are parsed around the cursor only (16 KB),
+  and scanned once instead of twice (bug 52).
+
+Not done: leaving out function bodies as a whole. It would cut the parser time by another 40-55 %, but
+calls and types inside them would need a second, home-made parser. Keeping the syntax trees of huge
+open headers: not needed with 16 KB parts, and it costs RAM.
+
+How it was checked that the short form loses nothing: `dump --check` compares the symbols of the whole
+text (`-`) with those of the short form (`+`) on about 6,600 real files. FSP -0/+14, lwIP -9/+26,
+FreeRTOS -90/+6 (junk from assembler sources of the PIC and SDCC ports), CMSIS 5 -10/+11, GoogleTest
+-35/+13, zlib -0/+1, Lua, coreutils, CppUTest no difference. What is left is in code that the parser
+cannot read in either form. All snippets of `tests/dialect.rs` run in both forms.
+
+Dropped, no gain worth the risk: more threads by default, a memory-mapped cache (needs unsafe code and
+keeps the file open), compressing the cache (slower start), reusing the old tree while typing.
+
+`scripts/bench.py`, same machine (Linux VM, 4 vCPU, 2 indexing threads), 3 runs each in turn, median.
+Generated repositories of 5,000 files and 487 MB, without and with 1.1 M call sites:
+
+| Metric | v0.2.0 | v1.0.0 | with calls v0.2.0 | v1.0.0 |
+|---|---|---|---|---|
+| First index | 55.3 s | 38.7 s | 55.3 s | 38.6 s |
+| CPU time of the index | 111.8 s | 77.4 s | 112.6 s | 77.5 s |
+| Peak RSS | 322 MB | 304 MB | 323 MB | 310 MB |
+| Idle RSS | 283 MB | 280 MB | 305 MB | 303 MB |
+| Idle RSS after cache load | 260 MB | 258 MB | 283 MB | 281 MB |
+| RSS after the query runs | 303 MB | 301 MB | 326 MB | 325 MB |
+| Cache file | 190.1 MB | 190.1 MB | 208.5 MB | 208.5 MB |
+| Cache load | 852 ms | 504 ms | 736 ms | 480 ms |
+| Definition p50 / p95 / max | 0.53 / 36.3 / 115 ms | 0.55 / 36.6 / 112 ms | 0.46 / 34.8 / 115 ms | 0.51 / 33.9 / 105 ms |
+| Hover p95 | 36.8 ms | 36.5 ms | 32.7 ms | 33.9 ms |
+| Call hierarchy p95 | 9.0 ms | 8.9 ms | 6.5 ms | 6.9 ms |
+| Workspace symbol | 117 ms | 118 ms | 127 ms | 127 ms |
+| Idle CPU | 0 % | 0 % | 0 % | 0 % |
+| Symbols | 7,492,110 | the same | 7,374,848 | the same |
+
+The machine was slower than when v0.2.0 was released (55 s instead of 50 s); both versions ran in turn
+on it. Differences of 1-3 ms in the p95 values are noise.
+
+Real code, `ra/fsp` of FSP (3,817 files, 166 MB), 3 runs each, median:
+
+| Metric | v0.2.0 | v1.0.0 |
+|---|---|---|
+| First index | 14.7 s | 5.3 s |
+| Peak / idle RSS | 188 / 135 MB | 170 / 115 MB |
+| Idle RSS after cache load | 38 MB | 39 MB |
+| Cache file | 24.9 MB | 25.0 MB |
+| Definition p95 / max | 12.5 / 56 ms | 6.8 / 35 ms |
+| Hover p95 | 9.2 ms | 2.3 ms |
+| Call hierarchy p95 | 9.6 ms | 1.8 ms |
+
+The cache (+0.4 %) and the RAM after a cache load (+1 MB) are slightly higher on this code, because
+v1.0.0 stores names that v0.2.0 lost. On the generated code, where both find the same names, they are
+equal or lower.
+
+- One open header of 20 MB (`iodefine` style): definition p50 107 → 14 ms, p95 298 → 105 ms; hover
+  p50 104 → 9 ms, p95 128 → 19 ms; RSS 94 → 73 MB. The p95 above 50 ms is the first request after
+  opening the file, which reads its 20 MB once.
+- While the first index runs (`lowPriority`): definition p50 1.2 ms, p95 26 ms, max 189 ms (v0.2.0:
+  1.7 / 26 / 167 ms). A job that uses all 4 cores needs 2.83 s next to the index and 2.66 s alone.
+
+### Task 5: hardening
+`tests/hardening.rs`, all on Windows and Linux in CI:
+
+| Case | Expected and seen |
+|---|---|
+| Files cut off at every kind of place; random damage, binary data, invalid UTF-8 | no crash; intact files keep right positions |
+| LF, CRLF, CR only | the same symbols at the same lines (BOM and UTF-16: Task 2) |
+| 24 kinds of nesting, 30,000 levels deep, many never closed | indexed; every request answered in less than 1 s (release build). Bugs 53 and 54 were found here |
+| A line of 3 MB, a header of 30,000 structs, a file above `maxFileSizeMB` | right positions; the too large file is skipped |
+| Damaged, cut off or old cache (each part of the file) | rebuilt silently, right answers, a valid file afterwards |
+| Storage that is a file, or a folder in place of the cache file | no cache, everything else works, nothing removed |
+| Two "branches": 200 of 300 files change, vanish or appear at once, with and without a running server | right answers after the update, no old jump |
+
+By hand on Linux: a storage of 1 MB on a full disk (index works, no cache, the temporary file is
+removed; an existing good cache is still loaded), and the real cache of v0.2.0 (replaced silently by
+one of nearly the same size). `tests/safety.rs` renames and deletes files while the index runs.
 
 ## v0.2.0
 

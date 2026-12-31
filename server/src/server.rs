@@ -955,17 +955,14 @@ impl Server {
             None => an.tree_at(offset, &mut self.parsers, &self.shared.opts),
         };
         if let Some((tref, base)) = tree {
-            let tree = tref.get();
-            if let Some(n) = tree
-                .root_node()
-                .descendant_for_byte_range(word.start - base, word.end - base)
-            {
+            let root = tref.get().root_node();
+            if let Some(n) = root.descendant_for_byte_range(word.start - base, word.end - base) {
                 let chunk = &an.buf[base..];
                 let exact = n.byte_range() == (word.start - base..word.end - base);
                 let local = if an.buf[word.clone()] != name[..] {
-                    resolve::find_local_at(n, word.start - base, chunk, &name)
+                    resolve::find_local_at(root, n, word.start - base, chunk, &name)
                 } else if n.kind() == "identifier" && exact {
-                    resolve::find_local(n, chunk, &name)
+                    resolve::find_local(root, n, chunk, &name)
                 } else {
                     None
                 };

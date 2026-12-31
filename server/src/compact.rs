@@ -116,7 +116,7 @@ pub fn compact(t: &[u8], functions: Option<&[FnHead]>, base: usize) -> Compact {
     while i < n {
         // Blanks and comments.
         let from = i;
-        let (mut breaks, mut comment) = (false, false);
+        let mut breaks = false;
         while i < n {
             match t[i] {
                 b' ' | b'\t' | 0x0b | 0x0c => i += 1,
@@ -132,17 +132,18 @@ pub fn compact(t: &[u8], functions: Option<&[FnHead]>, base: usize) -> Compact {
                         skip_line_comment(t, i)
                     };
                     breaks |= memchr::memchr2(b'\n', b'\r', &t[s..i]).is_some();
-                    comment = true;
                 }
                 _ => break,
             }
         }
         line_start |= breaks;
         if i > from {
-            if i - from <= 4 && !comment {
-                out.copy(t, from..i);
-            } else {
-                out.text.push(if breaks { b'\n' } else { b' ' });
+            // One blank is enough, also where statements were left out: a line
+            // break if there is one (a directive may stand before or after).
+            match out.text.last() {
+                Some(b'\n') => {}
+                Some(b' ') if !breaks => {}
+                _ => out.text.push(if breaks { b'\n' } else { b' ' }),
             }
             continue;
         }
@@ -210,7 +211,7 @@ pub fn compact(t: &[u8], functions: Option<&[FnHead]>, base: usize) -> Compact {
                     out.truncate(start);
                 }
                 // An empty statement is only needed after a label.
-                let before = out.text.trim_ascii_end().last();
+                let before = out.text.iter().rfind(|b| !b.is_ascii_whitespace());
                 if !code || stmt.keep || !matches!(before, Some(b';' | b'{' | b'}')) {
                     out.copy(t, r);
                 }
@@ -372,6 +373,9 @@ mod tests {
                 short(&src[..end]);
             }
         }
+        // Many statements that are left out: no work twice.
+        let long = "void f(void) {\n".to_string() + &"    /* x */ REG = 1;\n".repeat(50_000);
+        assert!(short(&long).len() < 100);
         let deep = "void f(void) { ".to_string() + &"{ ( [ = ".repeat(20000);
         compact(deep.as_bytes(), None, 0);
         short(&deep);
