@@ -287,6 +287,7 @@ fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
             bloom: Bloom { bits },
             dir,
             deprioritized,
+            preferred: false,
             live: true,
             calls: 0,
         });
@@ -343,6 +344,7 @@ mod tests {
                 mtime: 7,
                 size: 9,
                 deprioritized: k.ends_with(".h"),
+                preferred: false,
                 symbols: &s,
                 bloom,
             });

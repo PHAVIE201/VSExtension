@@ -333,6 +333,9 @@ impl Indexer {
         match cache::load(&path, self.shared.cfg.fingerprint()) {
             Ok((mut ix, _)) => {
                 ix.generation = 1;
+                let filter = self.shared.filter();
+                ix.set_preferred(|p| filter.is_preferred(p));
+                drop(filter);
                 let files = ix.file_count();
                 *self.shared.write() = ix;
                 self.saved_gen = 1;
@@ -650,6 +653,7 @@ impl Indexer {
                 mtime: f.mtime,
                 size: f.size,
                 deprioritized: f.deprioritized,
+                preferred: f.preferred,
                 symbols: &symbols,
                 // Re-allocate on this thread: long-lived data must not pin
                 // pages of the (short-lived) parse threads' heaps.

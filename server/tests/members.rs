@@ -2,50 +2,8 @@
 //! with the same names, so only the type of the whole expression tells which
 //! one is meant.
 mod common;
-use common::*;
-use serde_json::json;
+use common::check;
 use std::fmt::Write;
-
-/// A `|` in a line of `m.c` marks the name to look up, the `//=TAG` comment
-/// the line of the definition (`//@TAG` in any file). Nothing else may be
-/// offered.
-fn check(files: &[(&str, &str)], code: &str) {
-    let mut wrong = String::new();
-    let plain = code.replace('|', "");
-    let mut all = files.to_vec();
-    all.push(("m.c", &plain));
-    let f = Fixture::with(&all);
-    let mut l = f.server(json!({}));
-    l.open("m.c");
-    let mut seen = 0;
-    for (n, line) in code.lines().enumerate() {
-        let Some((text, tag)) = line.split_once("//=") else {
-            continue;
-        };
-        let mark = format!("//@{}", tag.trim());
-        let want = all
-            .iter()
-            .find_map(|(name, t)| {
-                let i = t.lines().position(|l| l.trim_end().ends_with(&mark))?;
-                Some((name.to_string(), i as u32))
-            })
-            .unwrap_or_else(|| panic!("no {mark}"));
-        let col = text.find('|').expect("no cursor") as u32;
-        let r = l.request(
-            "textDocument/definition",
-            json!({"textDocument": {"uri": l.uri("m.c")},
-                   "position": {"line": n, "character": col}}),
-        );
-        let got: Vec<(String, u32)> = l.locations(&r).into_iter().map(|x| (x.0, x.1)).collect();
-        if got != vec![want.clone()] {
-            let _ = writeln!(wrong, "{}\n   want {want:?}\n   got  {got:?}", text.trim());
-        }
-        seen += 1;
-    }
-    l.shutdown();
-    assert!(seen > 0);
-    assert!(wrong.is_empty(), "\n{wrong}");
-}
 
 /// CMSIS style header: `R_X_Type` structs with anonymous unions, `_b` bit
 /// fields, clusters and `((R_X_Type *) R_X_BASE)` macros.
@@ -251,6 +209,57 @@ void f(void)
     copy.BIT.|DIV = 1;                  //=b12.DIV
     CAN13.GAFL[1].|LONG = 1;            //=c13.GAFL
     CAN13.GAFLP->|LONG = 1;             //=c13.GAFL
+}
+",
+    );
+}
+
+#[test]
+fn designated_initializers() {
+    let mut h = String::new();
+    for u in 0..60 {
+        let _ = write!(
+            h,
+            "
+typedef struct st_pin{u}
+{{
+    int mode;                                  //@p{u}.mode
+    struct {{ int mode; }} pull;                 //@p{u}.pull
+}} pin{u}_t;
+typedef struct st_api{u}
+{{
+    int (*open)(void);                         //@a{u}.open
+    int mode;                                  //@a{u}.mode
+    pin{u}_t pin;                              //@a{u}.pin
+    pin{u}_t pins[4];                          //@a{u}.pins
+    pin{u}_t const *p_pins;                    //@a{u}.p_pins
+}} api{u}_t;
+"
+        );
+    }
+    check(
+        &[("api.h", &h)],
+        "\
+#include \"api.h\"
+struct instance { int open; int mode; int pin; }; /* a nearer struct with the same names */
+extern void use(const void *p);
+const api7_t g_api =
+{
+    .|open = 0,                                //=a7.open
+    .pin   = { .|mode = 1, },                  //=p7.mode
+    .pin.|mode = 2,                            //=p7.mode
+    .|pin.mode = 2,                            //=a7.pin
+    .pin.pull = { .|mode = 1 },                //=p7.pull
+    .pins  = { { .|mode = 1 }, [2] = { .|mode = 2 } }, //=p7.mode
+    .pins[1].|mode = 3,                        //=p7.mode
+    .p_pins = (pin8_t const[]) { { .|mode = 4 } }, //=p8.mode
+};
+static struct st_api9 const table[] = { { .|open = 0 }, { .open = 1 } }; //=a9.open
+struct st_api9 *const p_first = &(struct st_api9) { .|mode = 1 }; //=a9.mode
+void f(void)
+{
+    api10_t x = { .|mode = 1 };                //=a10.mode
+    use(&(api11_t) { .pin = { .|mode = 1 } }); //=p11.mode
 }
 ",
     );

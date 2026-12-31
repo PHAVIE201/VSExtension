@@ -174,6 +174,8 @@ pub struct MacroDef {
     pub ty: Option<Range<usize>>,
     /// Members selected from it: `#define CFG0 (RSCFD0.CH[0].CFG)`.
     pub fields: Vec<Range<usize>>,
+    /// The parameter `ty` is, e.g. 0 for `#define STATE(p) ((p)->state)`.
+    pub param: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +296,7 @@ pub fn scan(
     let mut dir_tokens = 0usize; // tokens seen after the directive name
     let mut cur_macro: Option<MacroDef> = None;
     let mut body: Vec<BodyTok> = Vec::new();
+    let mut params: Vec<Range<usize>> = Vec::new(); // the first few
     let mut asm_start: Option<usize> = None;
     let mut brace = 0u32;
     // Depth at every open `#if` (its branches are alternatives), and whether
@@ -309,6 +312,10 @@ pub fn scan(
                 match member_chain(text, &body) {
                     Some((base, fields)) => (m.ty, m.fields) = (Some(base), fields),
                     None => m.ty = type_hint(text, &body),
+                }
+                if let Some(ty) = &m.ty {
+                    let same = |p: &Range<usize>| text[p.clone()] == text[ty.clone()];
+                    m.param = params.iter().position(same).map(|k| k as u8);
                 }
                 r.macros.push(m);
             }
@@ -476,11 +483,13 @@ pub fn scan(
                         }
                         let fl = k < n && text[k] == b'(';
                         on_ident(&text[s..k], crate::hash::hash_bytes(&text[s..k]), s, brace);
+                        params.clear();
                         cur_macro = Some(MacroDef {
                             name: s..k,
                             function_like: fl,
                             ty: None,
                             fields: Vec::new(),
+                            param: None,
                         });
                         // The parameter list is not part of the body.
                         while fl && k < n && text[k] != b')' {
@@ -496,6 +505,9 @@ pub fn scan(
                                 }
                                 let id = &text[p..k];
                                 on_ident(id, crate::hash::hash_bytes(id), p, brace);
+                                if params.len() < 9 {
+                                    params.push(p..k);
+                                }
                                 k -= 1; // the loop steps over one byte
                             }
                             debug_assert!(k > from);
@@ -644,10 +656,8 @@ pub(crate) fn knr_params_follow(text: &[u8], i: usize) -> bool {
     false
 }
 
-/// Skip a quoted literal starting at `i` (the quote). Stops at an unescaped
-/// matching quote or at an unescaped line end. Returns the index after it.
 /// Skip blanks, block comments and line continuations inside a directive.
-fn skip_blank(text: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_blank(text: &[u8], mut i: usize) -> usize {
     loop {
         match &text[i.min(text.len())..] {
             [b' ' | b'\t' | 0x0b | 0x0c, ..] => i += 1,
@@ -662,7 +672,8 @@ fn skip_blank(text: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// End of the string or character literal whose quote is at `i`.
+/// End of the string or character literal whose quote is at `i`: after the
+/// matching quote or at an unescaped line end.
 pub(crate) fn skip_quoted(text: &[u8], i: usize) -> usize {
     if let Some(end) = skip_raw_string(text, i) {
         return end;

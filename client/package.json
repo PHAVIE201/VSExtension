@@ -151,6 +151,14 @@
           ],
           "description": "Results in folders with these names rank lower."
         },
+        "cNavLite.preferPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Globs of files whose results rank first."
+        },
         "cNavLite.logLevel": {
           "type": "string",
           "enum": [

@@ -193,9 +193,9 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
         .collect()
 }
 
-/// Sort key of a call target: (declaration only, other file, other
-/// directory, test folder); lower is better.
-type Rank = (bool, bool, bool, bool);
+/// Sort key of a call target: (declaration only, other file, rank of the
+/// file); lower is better.
+type Rank = (bool, bool, (bool, bool, bool));
 
 /// A called function and where it is called.
 pub type Callee = (Vec<u8>, Vec<Range>);
@@ -260,8 +260,7 @@ pub fn outgoing(
             let rank = (
                 !def,
                 key != Some(fkey),
-                f.map(|f| f.dir) != dir || dir.is_none(),
-                f.is_some_and(|f| f.deprioritized),
+                f.map_or((true, true, false), |f| f.rank(dir)),
             );
             let order = (rank, path.to_string(), l);
             if best.as_ref().is_some_and(|b| b.0 <= order) {

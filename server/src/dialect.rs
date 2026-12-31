@@ -263,6 +263,8 @@ struct Pass<'a> {
     knr: Option<(Range<usize>, usize)>,
     /// Names in dropped branches that may be headers of the next function.
     alt_heads: Vec<Range<usize>>,
+    /// Macros seen behind the parameter list of a function.
+    attributes: Vec<&'a [u8]>,
     /// Bytes that may still be scanned twice.
     budget: usize,
     /// `skip_directives(from)` = `to` for every directive in `from..to`.
@@ -288,6 +290,7 @@ pub fn analyze(text: &[u8], cpp: bool, chunk_size: usize) -> Dialect {
         last_boundary: 0,
         knr: None,
         alt_heads: Vec::new(),
+        attributes: Vec::new(),
         budget: text.len().saturating_mul(4),
         code_after: 0..0,
     };
@@ -904,11 +907,32 @@ impl<'a> Pass<'a> {
             }
             let name = self.declaration(&End::Open, i);
             let start = self.stmt.first().map_or(i, |t| t.s);
+            if name.is_none() && !self.cpp {
+                self.header_without_type();
+            }
             let f = name.map(|n| self.function(n, start));
             let ctx = if is_asm { Ctx::Asm } else { Ctx::Function };
             return self.enter(ctx, i, false, f);
         }
         self.enter(Ctx::Code, i, false, None);
+    }
+
+    /// `static MACRO(name, args) {`: the parser takes `MACRO` for the type of
+    /// a function without name, unless `static` is gone.
+    fn header_without_type(&mut self) {
+        let [storage @ .., m, g] = &self.stmt[..] else {
+            return;
+        };
+        if m.k == K::Id(Cls::Plain)
+            && g.k == K::Group
+            && (g.g.toks == 0 || g.g.ident_list())
+            && storage.iter().all(|t| t.k == K::Id(Cls::Storage))
+        {
+            for j in 0..self.stmt.len() - 2 {
+                let t = self.stmt[j];
+                self.blank(t.s..t.e);
+            }
+        }
     }
 
     fn function(&mut self, name: Range<usize>, start: usize) -> usize {
@@ -1269,10 +1293,21 @@ impl<'a> Pass<'a> {
                     && knr_params_follow(self.t, at + 1)
                 {
                     let t = self.stmt[k];
-                    return Some(t.s..t.e);
+                    // The grammar has no K&R functions that return pointers.
+                    for j in 0..k {
+                        if self.stmt[j].k == K::Punct(b'*') {
+                            self.blank(self.stmt[j].s..self.stmt[j].e);
+                        }
+                    }
+                    self.stmt.truncate(k + 2);
+                    return self.declarators(&End::Open).or(Some(t.s..t.e));
                 }
             }
         }
+        self.declarators(end)
+    }
+
+    fn declarators(&mut self, end: &End) -> Option<Range<usize>> {
         // A finished struct/enum body: only its declarators are left.
         if let Some(b) = self.stmt.iter().rposition(|t| t.k == K::Body) {
             self.after_body(b + 1);
@@ -1351,8 +1386,99 @@ impl<'a> Pass<'a> {
                     self.blank_plain_items(j..z);
                 }
             }
+            // `T *MACRO a, *MACRO b;`
+            if stop == K::Punct(b',') && !in_code && !self.cpp && r.is_none() {
+                has_type = true;
+                from = next + 1;
+                while self
+                    .stmt
+                    .get(from)
+                    .is_some_and(|t| matches!(t.k, K::Punct(b'*') | K::Id(Cls::Qual)))
+                {
+                    from += 1;
+                }
+                if from < self.stmt.len() {
+                    continue;
+                }
+            }
+            if let (Some(r), End::Open) = (&r, end) {
+                let name = self.stmt.iter().position(|t| t.s == r.start);
+                if let Some(g) = name.and_then(|k| self.stmt.get(k + 1)).copied() {
+                    self.parameters(g);
+                }
+            }
             return r.filter(|_| matches!(end, End::Open));
         }
+    }
+
+    /// `f(IN u8 *MACRO a, struct s *b MACRO)`: macros in the parameter list
+    /// `g` of a function definition.
+    fn parameters(&mut self, g: Tok) {
+        if g.k != K::Group || g.e - g.s > 4096 {
+            return;
+        }
+        let t = self.t;
+        let stmt = std::mem::take(&mut self.stmt);
+        let mut i = g.s + 1;
+        loop {
+            i = skip_ws(t, i);
+            let b = t[i.min(g.e - 1)];
+            if i + 1 >= g.e || b == b',' {
+                let (mut from, mut has_type) = (0, false);
+                loop {
+                    let (next, stop) = self.items_end(from);
+                    if next < self.stmt.len() && !matches!(stop, K::Punct(b'*') | K::Brack) {
+                        break; // C++ or a function pointer
+                    }
+                    self.specifiers(from, next, stop, has_type, &End::Semi);
+                    if stop != K::Punct(b'*') {
+                        break;
+                    }
+                    has_type = true;
+                    from = next + 1;
+                }
+                self.stmt.clear();
+                if i + 1 >= g.e {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            let s = i;
+            let k = if is_ident_start(b) {
+                i = ident_end(t, i);
+                K::Id(classify(&t[s..i]))
+            } else if matches!(b, b'(' | b'[') {
+                let mut depth = 0;
+                while i < g.e {
+                    match t[i] {
+                        b'(' | b'[' => depth += 1,
+                        b')' | b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if b == b'(' {
+                    K::Group
+                } else {
+                    K::Brack
+                }
+            } else {
+                i += 1;
+                K::Punct(b)
+            };
+            self.stmt.push(Tok {
+                k,
+                s,
+                e: i,
+                first: false,
+                g: Group::default(),
+            });
+        }
+        self.stmt = stmt;
     }
 
     /// `API type_t (name)(int a);` and `type_t *(name)(other_t *a);` (the
@@ -1458,6 +1584,21 @@ impl<'a> Pass<'a> {
         }
         let (t, g) = (self.t, self.stmt[j]);
         let s = skip_ws(t, g.s + 1);
+        // `int (*VOLATILE name)(args)`
+        if t.get(s) == Some(&b'*') {
+            let s = skip_ws(t, s + 1);
+            let e = ident_end(t, s);
+            let name = skip_ws(t, e);
+            let after = ident_end(t, name);
+            if e > s
+                && after > name
+                && classify(&t[s..e]) == Cls::Plain
+                && matches!(t.get(skip_ws(t, after)), Some(b')' | b'['))
+            {
+                self.blank(s..e);
+            }
+            return;
+        }
         let e = ident_end(t, s);
         let star = skip_ws(t, e);
         if macro_score(&t[s..e]) < 2 || t.get(star) != Some(&b'*') {
@@ -1542,6 +1683,10 @@ impl<'a> Pass<'a> {
         (j, K::Punct(b';'))
     }
 
+    fn is_typedef(&self) -> bool {
+        self.stmt.iter().take(3).any(|t| t.k == K::Id(Cls::Typedef))
+    }
+
     /// The identifiers `from..to` in front of `stop`: find the type and the
     /// declared name, blank the rest. Returns the declared function name.
     fn specifiers(
@@ -1564,7 +1709,14 @@ impl<'a> Pass<'a> {
                 .get(j + 1)
                 .copied()
                 .filter(|g| g.k == K::Group && j + 1 < to);
+            let own_type = K::Id(Cls::Type) == t.k
+                && j + 1 == to
+                && (has_type || !q.is_empty())
+                && self.is_typedef()
+                && self.t[t.s..t.e].ends_with(b"_t");
             match t.k {
+                // `typedef u8 uint8_t;`: the name, not the type.
+                _ if own_type => q.push((t, None)),
                 K::Id(Cls::Plain) => {
                     if tag {
                         tag = false; // struct tag
@@ -1695,6 +1847,12 @@ impl<'a> Pass<'a> {
             self.blank_items(&rest);
             if !tail.iter().any(|(t, _)| score(t) == 0) || open {
                 self.blank_items(&tail);
+                for (t, g) in &tail {
+                    let w = self.text(t);
+                    if g.is_none() && self.attributes.len() < 16 && !self.attributes.contains(&w) {
+                        self.attributes.push(w);
+                    }
+                }
             }
             return Some(nt.s..nt.e);
         }
@@ -1728,7 +1886,10 @@ impl<'a> Pass<'a> {
                     // `MACRO(x) name;`
                     let (mt, mg) = q[0];
                     let last = q[q.len() - 1];
-                    if last.1.is_none() && !matches!(end, End::Close) {
+                    if self.attributes.contains(&self.text(&last.0)) {
+                        // `DECLARE_TASK(name) ATTRIBUTE;`
+                        self.blank_items(&q);
+                    } else if last.1.is_none() && !matches!(end, End::Close) {
                         if let Some(g) = mg {
                             self.macro_type(&mt, &g);
                         }
@@ -1755,6 +1916,13 @@ impl<'a> Pass<'a> {
             let worst = names.iter().map(|t| macro_score(self.text(t))).max();
             let least = names.iter().map(|t| macro_score(self.text(t))).min();
             if has_type && worst == least {
+                if from > 0 && self.stmt[from - 1].k == K::Punct(b'*') {
+                    // `T *MACRO name;`: qualifiers come before the name.
+                    names.pop();
+                    for t in names {
+                        self.blank(t.s..t.e);
+                    }
+                }
                 break; // `uint8_t A B;`: cannot tell
             }
             // An attribute after the name, a macro in front, or else the
@@ -2115,6 +2283,7 @@ impl<'a> Pass<'a> {
             last_boundary: 0,
             knr: None,
             alt_heads: Vec::new(),
+            attributes: Vec::new(),
             budget: 0,
             code_after: 0..0,
         };

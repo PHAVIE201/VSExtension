@@ -18,8 +18,11 @@ use tree_sitter::Node;
 
 use crate::config::DEFINITION_MAX_RESULTS;
 use crate::docs::{Analysis, Doc, LiveDoc};
-use crate::extract::{declarator_name, ExtractOptions, FileSymbols, Parsers};
+use crate::extract::{
+    call_in, declarator_name, ExtractOptions, FileSymbols, Lang, Parsers, PARAM_HINT,
+};
 use crate::index::{FileRec, Index};
+use crate::lexer::skip_blank;
 use crate::symbols::SymKind;
 use crate::text::{utf16_len, word_at};
 use crate::uri::path_to_uri;
@@ -95,7 +98,39 @@ pub struct Cand<'a> {
     pub container: &'a [u8],
     pub ty: &'a [u8],
     pub tier: u8,
+    pub preferred: bool,
     pub deprio: bool,
+}
+
+/// `.c`, `.cpp`, ...: files that are compiled, not included.
+fn is_source_file(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    ["c", "cc", "cpp", "cxx"]
+        .iter()
+        .any(|x| ext.eq_ignore_ascii_case(x))
+}
+
+impl Cand<'_> {
+    /// Lower is better. What the file itself defines is what the name means
+    /// there; everywhere else `preferPaths` decide first.
+    fn priority(&self) -> (bool, bool, bool, u8, bool) {
+        let other = self.tier > 0;
+        // Macros and types of another source file cannot be meant, unless it
+        // is included (rare). Functions and variables can.
+        let hidden = other
+            && !matches!(
+                self.kind,
+                SymKind::Function | SymKind::Variable | SymKind::MacroDecl
+            )
+            && self.file.is_some_and(|f| is_source_file(&f.path));
+        (
+            other,
+            other && !self.preferred,
+            hidden,
+            self.tier,
+            self.deprio,
+        )
+    }
 }
 
 pub struct Resolver<'a> {
@@ -185,17 +220,17 @@ impl<'a> Resolver<'a> {
 
     fn tier(&self, f: &FileRec) -> u8 {
         if Some(f.key.as_str()) == self.doc.key.as_deref() {
-            0
-        } else if Some(f.dir) == self.dir_id {
-            1
-        } else if self
+            return 0;
+        }
+        let included = self
             .include_suffixes
             .iter()
-            .any(|s| key_ends_with(&f.key, s))
-        {
-            2
-        } else {
-            3
+            .any(|s| key_ends_with(&f.key, s));
+        match (Some(f.dir) == self.dir_id, included) {
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, true) => 3,
+            (false, false) => 4,
         }
     }
 
@@ -230,6 +265,7 @@ impl<'a> Resolver<'a> {
                 container: ix.name_str(s.container()),
                 ty: ix.name_str(s.ty()),
                 tier: self.tier(f),
+                preferred: f.preferred,
                 deprio: f.deprioritized,
             });
         }
@@ -250,6 +286,7 @@ impl<'a> Resolver<'a> {
                         container: fs.strings.resolve(s.container),
                         ty: fs.strings.resolve(s.ty),
                         tier: file.map_or(0, |f| self.tier(f)),
+                        preferred: file.is_some_and(|f| f.preferred),
                         deprio: file.is_some_and(|f| f.deprioritized),
                     });
                 }
@@ -282,6 +319,7 @@ impl<'a> Resolver<'a> {
                 merge(&mut out, self.chain(&cur, depth));
             } else {
                 for c in self.lookup(&cur) {
+                    // (A macro without parameters has no `PARAM_HINT`.)
                     if matches!(c.kind, SymKind::Typedef | SymKind::Macro) && !c.ty.is_empty() {
                         merge(&mut out, [c.ty.to_vec()]);
                     }
@@ -317,9 +355,27 @@ impl<'a> Resolver<'a> {
                 c.kind,
                 SymKind::Variable | SymKind::Macro | SymKind::MacroFn | SymKind::Function
             );
-            if value && !c.ty.is_empty() && !set.iter().any(|t| t == c.ty) {
+            if value && !c.ty.is_empty() && c.ty[0] != PARAM_HINT && !set.iter().any(|t| t == c.ty)
+            {
                 merge(&mut set, self.follow(c.ty, depth));
             }
+        }
+        set
+    }
+
+    /// Types of `name(args...)`: what the function or function pointer returns
+    /// or the macro stands for. `arg(k)`: types of the k-th argument.
+    fn call_types(&self, name: &[u8], arg: impl Fn(usize) -> Option<Types>) -> Types {
+        let mut set = self.value_types(name, 0);
+        for c in self.lookup(name) {
+            let [PARAM_HINT, k, fields @ ..] = c.ty else {
+                continue;
+            };
+            let mut types = arg(k.wrapping_sub(b'0') as usize).unwrap_or_default();
+            for f in fields.split(|&b| b == b'.').skip(1) {
+                types = self.field_types(&types, f, 0);
+            }
+            merge(&mut set, types);
         }
         set
     }
@@ -379,18 +435,23 @@ impl Local<'_> {
     }
 }
 
-/// If `at` is inside a `#define NAME(a, b) ...` and `name` is one of its
-/// parameters: the offset of that parameter and the extent of the directive.
-pub fn macro_param(raw: &[u8], at: usize, name: &[u8]) -> Option<(usize, std::ops::Range<usize>)> {
-    let is_eol = |b: &u8| matches!(b, b'\n' | b'\r');
-    // End of the line content that starts at or contains `i`.
-    let line_end = |i: usize| {
-        raw[i..]
-            .iter()
-            .position(is_eol)
-            .map_or(raw.len(), |p| i + p)
-    };
-    let continued = |end: usize| raw[..end].trim_ascii_end().ends_with(b"\\") && end < raw.len();
+/// The `#define` a position is in.
+pub struct Define {
+    /// Start of its first line.
+    start: usize,
+    /// Parentheses of the parameter list of `NAME(a, b)`.
+    params: Option<std::ops::Range<usize>>,
+    /// Start of the body.
+    pub body: usize,
+}
+
+fn is_eol(b: &u8) -> bool {
+    matches!(b, b'\n' | b'\r')
+}
+
+/// The directive (with its continuation lines) around `at`, if it is a
+/// `#define`.
+pub fn define_at(raw: &[u8], at: usize) -> Option<Define> {
     let prev_end = |start: usize| match &raw[..start] {
         [.., b'\r', b'\n'] => start - 2,
         [] => 0,
@@ -409,54 +470,71 @@ pub fn macro_param(raw: &[u8], at: usize, name: &[u8]) -> Option<(usize, std::op
         }
         start = first;
     }
-    let skip = |mut i: usize, f: fn(&u8) -> bool| {
-        while i < raw.len() && f(&raw[i]) {
-            i += 1;
-        }
-        i
-    };
-    let blank: fn(&u8) -> bool = |b| matches!(b, b' ' | b'\t');
-    let ident: fn(&u8) -> bool = |b| crate::text::is_ident_char(*b);
-    let i = skip(start, blank);
+    let i = skip_blank(raw, start);
     if raw.get(i) != Some(&b'#') {
         return None;
     }
-    let i = skip(i + 1, blank);
-    let j = skip(i, ident);
+    let word = |i: usize| {
+        i + raw[i..]
+            .iter()
+            .take_while(|&&b| crate::text::is_ident_char(b))
+            .count()
+    };
+    let i = skip_blank(raw, i + 1);
+    let j = word(i);
     if &raw[i..j] != b"define" {
         return None;
     }
-    let i = skip(skip(j, blank), ident);
-    if raw.get(i) != Some(&b'(') || at <= i {
-        return None;
-    }
-    let close = i + raw[i..].iter().position(|&b| b == b')')?;
-    let mut p = i + 1;
-    let mut found = None;
-    while p < close {
-        let e = skip(p, ident).min(close);
-        if e > p {
-            if &raw[p..e] == name {
-                found = Some(p);
-                break;
-            }
-            p = e;
-        } else {
-            p += 1;
+    let name_end = word(skip_blank(raw, j));
+    let params = match raw.get(name_end) {
+        Some(b'(') => {
+            let close = raw[name_end..].iter().position(|&b| b == b')')?;
+            Some(name_end..name_end + close + 1)
         }
+        _ => None,
+    };
+    Some(Define {
+        start,
+        body: params.as_ref().map_or(name_end, |p| p.end),
+        params,
+    })
+}
+
+/// If `at` is inside a `#define NAME(a, b) ...` and `name` is one of its
+/// parameters: the offset of that parameter and the extent of the directive.
+pub fn macro_param(raw: &[u8], at: usize, name: &[u8]) -> Option<(usize, std::ops::Range<usize>)> {
+    let d = define_at(raw, at)?;
+    let params = d.params.filter(|p| at > p.start)?;
+    let mut p = params.start + 1;
+    let mut found = None;
+    while p < params.end {
+        let e = p + raw[p..params.end]
+            .iter()
+            .take_while(|&&b| crate::text::is_ident_char(b))
+            .count();
+        if raw[p..e] == *name && e > p {
+            found = Some(p);
+            break;
+        }
+        p = e.max(p + 1);
     }
     let param = found?;
-    let mut end = line_end(start);
-    while continued(end) {
-        end = line_end(
-            end + if raw[end..].starts_with(b"\r\n") {
-                2
-            } else {
-                1
-            },
-        );
+    let line_end = |i: usize| {
+        raw[i..]
+            .iter()
+            .position(is_eol)
+            .map_or(raw.len(), |p| i + p)
+    };
+    let mut end = line_end(params.end);
+    while raw[..end].trim_ascii_end().ends_with(b"\\") && end < raw.len() {
+        let eol = if raw[end..].starts_with(b"\r\n") {
+            2
+        } else {
+            1
+        };
+        end = line_end(end + eol);
     }
-    (at < end).then_some((param, start..end))
+    (at < end).then_some((param, d.start..end))
 }
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
@@ -503,7 +581,14 @@ pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) ->
     while let Some(p) = cur {
         let mut best = None;
         match p.kind() {
-            "compound_statement" => scan_block(p, src, name, pos, &mut best, 0),
+            "compound_statement" => {
+                scan_block(p, src, name, pos, &mut best, 0);
+                if best.is_none() {
+                    if let Some(l) = macro_header_arg(p, src, name) {
+                        return Some(l);
+                    }
+                }
+            }
             "for_statement" => {
                 if let Some(init) = p.child_by_field_name("initializer") {
                     scan_decl(init, src, name, pos, &mut best);
@@ -513,7 +598,7 @@ pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) ->
             "for_range_loop" => scan_decl(p, src, name, pos, &mut best),
             "catch_clause" => {
                 if let Some(l) = p.child_by_field_name("parameters") {
-                    scan_params(l, src, name, &mut best);
+                    scan_params(l, src, name, pos, &mut best);
                 }
             }
             // `if (int x = f())`, `if (auto x = f(); x > 0)`.
@@ -531,16 +616,13 @@ pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) ->
                 let mut d = p.child_by_field_name("declarator");
                 while let Some(x) = d {
                     if let Some(l) = x.child_by_field_name("parameters") {
-                        scan_params(l, src, name, &mut best);
+                        scan_params(l, src, name, pos, &mut best);
                     }
                     d = x.child_by_field_name("declarator");
                 }
                 // K&R style: `int f(a) int a; { ... }`.
                 for c in named_children(p).filter(|c| c.kind() == "declaration") {
                     scan_decl(c, src, name, usize::MAX, &mut best);
-                }
-                if best.is_none() && p.kind() == "function_definition" {
-                    return None;
                 }
             }
             "translation_unit" => return None,
@@ -570,13 +652,62 @@ fn scan_decl<'t>(decl: Node<'t>, src: &[u8], name: &[u8], pos: usize, best: &mut
     }
 }
 
-fn scan_params<'t>(list: Node<'t>, src: &[u8], name: &[u8], best: &mut Found<'t>) {
+fn scan_params<'t>(list: Node<'t>, src: &[u8], name: &[u8], pos: usize, best: &mut Found<'t>) {
     if list.kind() != "parameter_list" {
         return;
     }
     for p in named_children(list) {
-        scan_decl(p, src, name, usize::MAX, best);
+        // In `f(Mode Mode)` the first one is the type.
+        let is_type = p
+            .child_by_field_name("type")
+            .is_some_and(|t| t.byte_range().contains(&pos));
+        if !is_type {
+            scan_decl(p, src, name, usize::MAX, best);
+        }
     }
+}
+
+fn in_function(block: Node) -> bool {
+    let mut cur = block.parent();
+    while let Some(p) = cur {
+        if matches!(p.kind(), "compound_statement" | "function_definition") {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// `TASK_FUNCTION(task, args) { use(args); }`: the argument `name` of the
+/// macro in front of the block `body`, which stands for a function.
+fn macro_header_arg<'t>(body: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
+    let parent = body.parent()?;
+    let header = match parent.kind() {
+        // The parser takes the arguments for the declarator or parameters.
+        "function_definition" => parent
+            .child_by_field_name("declarator")
+            .filter(|_| parent.child_by_field_name("type").is_none())?
+            .child_by_field_name("parameters")?,
+        _ if !in_function(body) => {
+            let mut prev = body.prev_named_sibling()?;
+            while prev.kind() == "comment" {
+                prev = prev.prev_named_sibling()?;
+            }
+            if prev.is_error() {
+                prev = named_children(prev).last()?;
+            }
+            call_in(prev)?.child_by_field_name("arguments")?
+        }
+        _ => return None,
+    };
+    let arg = named_children(header)
+        .find(|a| a.named_child_count() <= 1 && !a.is_error() && text(src, *a) == name)?;
+    Some(Local {
+        name: arg,
+        decl: header,
+        scope: body,
+        external: true, // `TEST(Can_Init, Works) { Can_Init(); }`
+    })
 }
 
 /// The last declaration of `name` before `pos` directly in `block`.
@@ -619,6 +750,52 @@ fn decl_type<'s>(decl: Node, src: &'s [u8]) -> Option<&'s [u8]> {
     })
 }
 
+/// Types `x` in `{ .x = 1 }`, `{ .a.x = 1 }`, `{ [2] = { .x = 1 } }` is a
+/// member of.
+fn designator_containers(r: &Resolver, d: Node, src: &[u8], depth: usize) -> Option<Types> {
+    let pair = d.parent()?;
+    let mut types = initializer_types(r, pair.parent()?, src, depth)?;
+    for i in 0..pair.child_count() {
+        let c = pair.child(i)?;
+        if c.id() == d.id() {
+            return Some(types);
+        }
+        if c.kind() == "field_designator" {
+            types = r.field_types(&types, text(src, named_children(c).next()?), 0);
+        }
+    }
+    None
+}
+
+/// Types of the object that `{ ... }` initializes.
+fn initializer_types(r: &Resolver, list: Node, src: &[u8], depth: usize) -> Option<Types> {
+    if depth > 16 || list.kind() != "initializer_list" {
+        return None;
+    }
+    let p = list.parent()?;
+    match p.kind() {
+        "init_declarator" => decl_type(p.parent()?, src).map(|t| r.equivalents(t)),
+        "compound_literal_expression" => {
+            type_node_name(p.child_by_field_name("type")?, src).map(|t| r.equivalents(t))
+        }
+        // An element of an array has the type the whole array is known by.
+        "initializer_list" => initializer_types(r, p, src, depth + 1),
+        "initializer_pair" => {
+            let last = (0..p.child_count())
+                .filter_map(|i| p.child(i))
+                .rfind(|c| c.kind() == "field_designator");
+            match last {
+                Some(d) => {
+                    let base = designator_containers(r, d, src, depth + 1)?;
+                    Some(r.field_types(&base, text(src, named_children(d).next()?), 0))
+                }
+                None => initializer_types(r, p.parent()?, src, depth + 1),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn type_node_name<'s>(t: Node, src: &'s [u8]) -> Option<&'s [u8]> {
     match t.kind() {
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
@@ -653,7 +830,20 @@ pub enum Outcome<'a> {
         name: Vec<u8>,
         word: std::ops::Range<usize>,
         cands: Vec<Cand<'a>>,
+        member: Member,
     },
+}
+
+/// What is known about a name selected with `.` or `->`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Member {
+    /// Not a member, or the type is not known.
+    Unknown,
+    /// The candidates are members of the right type.
+    Found,
+    /// The type (known by these names) has no such member as far as the
+    /// index knows: declared by a macro or in a base class.
+    Missing(Types),
 }
 
 /// What a request is about: the position in an open document.
@@ -668,9 +858,10 @@ pub struct Query<'a> {
 }
 
 /// Main entry for definition/declaration requests.
-pub fn goto(q: &Query, parsers: &mut Parsers, opts: &ExtractOptions) -> Vec<Location> {
+/// The locations to jump to, and what is known about a member.
+pub fn goto(q: &Query, parsers: &mut Parsers, opts: &ExtractOptions) -> (Vec<Location>, Member) {
     let (doc, an) = (q.doc, q.an);
-    match analyze(q, parsers, opts) {
+    let found = match analyze(q, parsers, opts) {
         Outcome::Nothing => Vec::new(),
         Outcome::Include(v) => v,
         Outcome::Local { name, decl: _ } => {
@@ -680,9 +871,13 @@ pub fn goto(q: &Query, parsers: &mut Parsers, opts: &ExtractOptions) -> Vec<Loca
             loc(&doc.uri, ln, col, w).into_iter().collect()
         }
         Outcome::Cands {
-            resolver, cands, ..
-        } => locations(&resolver, &cands),
-    }
+            resolver,
+            cands,
+            member,
+            ..
+        } => return (locations(&resolver, &cands), member),
+    };
+    (found, Member::Unknown)
 }
 
 /// Resolve what the cursor names, without turning it into locations.
@@ -760,13 +955,22 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
                 }
                 "field_identifier" => {
                     ctx = Ctx::Field;
-                    if let Some(p) = node.parent().filter(|p| p.kind() == "field_expression") {
-                        if let Some(arg) = p.child_by_field_name("argument") {
-                            containers = expr_containers(&r, arg, chunk, 0);
+                    containers = node.parent().and_then(|p| match p.kind() {
+                        "field_expression" => {
+                            expr_containers(&r, p.child_by_field_name("argument")?, chunk, 0)
                         }
-                    }
+                        "field_designator" => designator_containers(&r, p, chunk, 0),
+                        _ => None,
+                    });
                 }
                 "type_identifier" => {
+                    // A macro next to a variable can make it look like a type.
+                    let tag = node.parent().is_some_and(|p| {
+                        p.kind().ends_with("_specifier") && p.kind() != "macro_type_specifier"
+                    });
+                    if let Some(l) = find_local(node, chunk, name).filter(|l| !tag && !l.external) {
+                        return l.outcome(base);
+                    }
                     ctx = match node.parent().map(|p| p.kind()) {
                         Some(
                             "struct_specifier" | "union_specifier" | "enum_specifier"
@@ -794,20 +998,30 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
     }
 
     let mut cands = r.lookup(name);
-    if let (true, Some(local)) = (cands.is_empty(), external) {
+    if let Some(local) = external.filter(|_| !cands.iter().any(|c| ctx.accepts(c))) {
         return local;
     }
-    if let Some(cs) = &containers {
+    let mut member = Member::Unknown;
+    if let Some(cs) = containers {
         let filtered: Vec<Cand> = cands
             .iter()
             .filter(|c| Ctx::Field.accepts(c) && cs.iter().any(|x| x == c.container))
             .cloned()
             .collect();
-        if !filtered.is_empty() {
+        member = if filtered.is_empty() {
+            Member::Missing(cs)
+        } else {
             cands = filtered;
-        }
+            Member::Found
+        };
     }
-    let mut cands = rank(cands, ctx, mode);
+    // Members of other types are no answer, except in C++, where the member
+    // may be inherited.
+    if matches!(member, Member::Missing(_)) && an.lang != Lang::Cpp {
+        // `#define Freq fc.freq` ... `node.Freq`
+        cands.retain(|c| matches!(c.kind, SymKind::Macro | SymKind::MacroFn));
+    }
+    let mut cands = rank(cands, ctx, mode, member == Member::Found);
     if let Some(inv) = &invoker {
         prefer_related_macros(&mut cands, inv);
     }
@@ -816,6 +1030,7 @@ pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) 
         name: name.to_vec(),
         word,
         cands,
+        member,
     }
 }
 
@@ -889,7 +1104,18 @@ fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Ty
         "cast_expression" => r.equivalents(type_node_name(e.child_by_field_name("type")?, src)?),
         // The value of a call: what the function, macro or function pointer
         // returns, which is also the type of its declaration.
-        "call_expression" => return sub(e.child_by_field_name("function")?),
+        "call_expression" => {
+            let f = e.child_by_field_name("function")?;
+            if f.kind() != "identifier" || find_local(f, src, text(src, f)).is_some() {
+                return sub(f);
+            }
+            let args = e.child_by_field_name("arguments");
+            r.call_types(text(src, f), |k| {
+                sub(named_children(args?)
+                    .filter(|a| a.kind() != "comment")
+                    .nth(k)?)
+            })
+        }
         "parenthesized_expression" => return sub(named_children(e).next()?),
         "pointer_expression" | "subscript_expression" | "update_expression" => {
             return sub(e.child_by_field_name("argument")?);
@@ -914,15 +1140,36 @@ fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Ty
     (!set.is_empty()).then_some(set)
 }
 
+/// `typedef struct X { ... } X;` gives two results for one type: only keep
+/// the struct.
+fn drop_typedefs_of_tags(mut cands: Vec<Cand>) -> Vec<Cand> {
+    fn place<'c>(c: &Cand<'c>) -> Option<&'c str> {
+        c.file.map(|f| f.key.as_str())
+    }
+    let tags: Vec<_> = cands
+        .iter()
+        .filter(|c| c.kind.is_tag() && c.def)
+        .map(place)
+        .collect();
+    if !tags.is_empty() {
+        cands.retain(|c| c.kind != SymKind::Typedef || !tags.contains(&place(c)));
+    }
+    cands
+}
+
 /// Context filter, definition/declaration preference, priority grouping:
 /// the best group of equivalent candidates, best first, without duplicates,
 /// at most `DEFINITION_MAX_RESULTS`.
-pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode) -> Vec<Cand<'a>> {
+///
+/// `members`: the candidates are members of the types an expression may have
+/// (`#if` alternatives of a typedef). Each type keeps its best ones.
+pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode, members: bool) -> Vec<Cand<'a>> {
     if cands.is_empty() {
         return Vec::new();
     }
     let by_ctx: Vec<Cand> = cands.iter().filter(|c| ctx.accepts(c)).cloned().collect();
     let cands = if by_ctx.is_empty() { cands } else { by_ctx };
+    let cands = drop_typedefs_of_tags(cands);
     let want_def = mode == Mode::Definition;
     let preferred: Vec<Cand> = cands
         .iter()
@@ -936,25 +1183,29 @@ pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode) -> Vec<Cand<'a>> {
     };
     cands.sort_by(|a, b| {
         (
-            a.tier,
-            a.deprio,
+            a.priority(),
             a.file.map(|f| f.path.as_str()).unwrap_or(""),
             a.line,
             a.col,
         )
             .cmp(&(
-                b.tier,
-                b.deprio,
+                b.priority(),
                 b.file.map(|f| f.path.as_str()).unwrap_or(""),
                 b.line,
                 b.col,
             ))
     });
     // Only the best priority group ("equivalent" results) is returned.
-    let best = (cands[0].tier, cands[0].deprio);
+    let mut best: Vec<(&[u8], _)> = Vec::new();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for c in cands.into_iter().filter(|c| (c.tier, c.deprio) == best) {
+    for c in cands {
+        let group: &[u8] = if members { c.container } else { b"" };
+        match best.iter().find(|b| b.0 == group) {
+            Some(b) if b.1 != c.priority() => continue,
+            Some(_) => {}
+            None => best.push((group, c.priority())),
+        }
         let key = (c.file.map(|f| f.key.as_str()).unwrap_or(""), c.line, c.col);
         if !seen.insert(key) {
             continue;

@@ -443,3 +443,54 @@ impl Drop for Lsp {
         let _ = self.child.wait();
     }
 }
+
+/// Check "Go to Definition" for marked places of `m.c`. A `|` in a line marks
+/// the name to look up, the comment `//=TAG` the line of the definition, which
+/// ends with `//@TAG` (`/*@TAG*/ \\` in a macro) in any file. All results must match (`//=A,B` in this
+/// order, `//=NONE` for no result).
+pub fn check(files: &[(&str, &str)], code: &str) {
+    let mut wrong = String::new();
+    let plain = code.replace('|', "");
+    let mut all = files.to_vec();
+    all.push(("m.c", &plain));
+    let place = |tag: &str| -> (String, u32) {
+        let marks = [format!("//@{tag}"), format!("/*@{tag}*/ \\")];
+        all.iter()
+            .find_map(|(name, t)| {
+                let i = t
+                    .lines()
+                    .position(|l| marks.iter().any(|m| l.trim_end().ends_with(m)))?;
+                Some((name.to_string(), i as u32))
+            })
+            .unwrap_or_else(|| panic!("no {}", marks[0]))
+    };
+    let f = Fixture::with(&all);
+    let mut l = f.server(serde_json::json!({}));
+    l.open("m.c");
+    let mut seen = 0;
+    for (n, line) in code.lines().enumerate() {
+        let Some((text, tags)) = line.split_once("//=") else {
+            continue;
+        };
+        let want: Vec<_> = tags
+            .split(',')
+            .map(str::trim)
+            .filter(|t| *t != "NONE")
+            .map(place)
+            .collect();
+        let col = text.find('|').expect("no cursor") as u32;
+        let r = l.request(
+            "textDocument/definition",
+            serde_json::json!({"textDocument": {"uri": l.uri("m.c")},
+                   "position": {"line": n, "character": col}}),
+        );
+        let got: Vec<(String, u32)> = l.locations(&r).into_iter().map(|x| (x.0, x.1)).collect();
+        if got != want {
+            wrong += &format!("{}\n   want {want:?}\n   got  {got:?}\n", text.trim());
+        }
+        seen += 1;
+    }
+    l.shutdown();
+    assert!(seen > 0);
+    assert!(wrong.is_empty(), "\n{wrong}");
+}

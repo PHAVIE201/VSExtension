@@ -186,9 +186,20 @@ pub struct FileRec {
     pub bloom: Bloom,
     pub dir: u32,
     pub deprioritized: bool,
+    /// Matches `preferPaths`. Not in the cache file: the setting can change
+    /// without a new index.
+    pub preferred: bool,
     pub live: bool,
     /// Number of `Call` symbols in the file's range.
     pub calls: u32,
+}
+
+impl FileRec {
+    /// Order of the files when nothing else tells them apart, as seen from
+    /// the directory `dir`: preferred, same directory, not a test folder.
+    pub fn rank(&self, dir: Option<u32>) -> (bool, bool, bool) {
+        (!self.preferred, Some(self.dir) != dir, self.deprioritized)
+    }
 }
 
 #[derive(Default)]
@@ -219,6 +230,7 @@ pub struct NewFile<'a> {
     pub mtime: u64,
     pub size: u64,
     pub deprioritized: bool,
+    pub preferred: bool,
     pub symbols: &'a FileSymbols,
     pub bloom: Bloom,
 }
@@ -247,6 +259,13 @@ impl Index {
 
     pub fn file_id(&self, key: &str) -> Option<u32> {
         self.by_key.get(key).copied()
+    }
+
+    /// Mark the files for which `f` (called with their path) is true.
+    pub fn set_preferred(&mut self, f: impl Fn(&Path) -> bool) {
+        for rec in &mut self.files {
+            rec.preferred = rec.live && f(Path::new(&rec.path));
+        }
     }
 
     pub fn file(&self, id: u32) -> Option<&FileRec> {
@@ -372,6 +391,7 @@ impl Index {
                     bloom: Bloom::default(),
                     dir,
                     deprioritized: false,
+                    preferred: false,
                     live: false,
                     calls: 0,
                 });
@@ -438,6 +458,7 @@ impl Index {
         rec.bloom = f.bloom;
         rec.dir = dir;
         rec.deprioritized = f.deprioritized;
+        rec.preferred = f.preferred;
         rec.live = true;
         rec.calls = calls;
         self.live_calls += calls as usize;
@@ -702,6 +723,7 @@ mod tests {
             mtime: 1,
             size: 2,
             deprioritized: false,
+            preferred: false,
             symbols: &s,
             bloom: Bloom::default(),
         })

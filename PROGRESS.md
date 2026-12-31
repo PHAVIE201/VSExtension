@@ -9,8 +9,8 @@ Development log: decisions, measurements and review notes. Newest version first.
 |---|---|
 | 1. Bare macros lose the next declaration | ✅ done |
 | 2. Bug hunt | ✅ done |
-| 3. Features (trailing doc comments, member chains, `preferPaths`) | ⏳ next |
-| 4. Optimization (v0.2.0 vs v1.0.0) | – |
+| 3. Features (trailing doc comments, member chains, `preferPaths`) | ✅ done |
+| 4. Optimization (v0.2.0 vs v1.0.0) | ⏳ next |
 | 5. Hardening | – |
 | 6. Final review, release docs, PR | – |
 
@@ -136,6 +136,20 @@ installer had dropped the bit. That is a write outside `storageUri`; now the log
 | 33 | Rebuild Index does nothing after repeated crashes | the dead client was kept | starts a new server | e2e |
 | 34 | Server binary that cannot be started: uncaught exception in the extension host | no `error` listener | reported in the log and status bar | review only |
 | 35 | The storage folder was created before it was checked | order | `storage.rs` | `storage.rs` |
+| 36 | Hover shows the trailing comment of the previous member as documentation | every comment above counted | `hover.rs` | `trailing_doc_comments` |
+| 37 | `(p + 1)->x`, `(c ? a : b)->x`, `fp()->x`, `MACRO(n).x` offer every `x` | only simple expressions had a type | `resolve.rs`, member chains in macro bodies (`lexer.rs`) | `members.rs` |
+| 38 | Macros that select a member of their argument (`#define G(L) (L->l_g)`): member of a wrong type | the parameter was looked up as a global name | the argument decides (`call_types`) | `styles.rs` |
+| 39 | `.field = x` in initializers goes to fields of other types | type of the initialized object not used | `designator_containers` | `designated_initializers` |
+| 40 | Locals used inside `LIST_FOREACH(x) { }` or `CASE(OP) { }` not found | the block looks like a nested function and ended the scope search | `find_local_at` | `styles.rs` |
+| 41 | `typedef unsigned char uint8_t;`, `size_t`, `bool`: never found | the grammar reads these names as built-in types | `extract.rs`, `dialect.rs` | `styles.rs` |
+| 42 | A macro, type or enum constant private to another `.c` file wins over the header | ranked by folder only | names of other source files after headers | `styles.rs` |
+| 43 | Members declared by a macro (`IP_PCB;` in a struct): jump to a field of the same name in another struct | the index has no such member, everything else was offered | search the `#define` bodies near the type; members of other types are no answer in C | `styles.rs`, `members_in_macro_bodies` |
+| 44 | Only one alternative of an `#if` typedef considered for its members | best include tier only | best of each type | `styles.rs` |
+| 45 | `f(T *conn LOCK_PARAM)`: `conn` unknown, `LOCK_PARAM` taken for the parameter; the same in arguments | macro after the last name | `dialect.rs` | `styles.rs` |
+| 46 | `struct item * LIST_VOLATILE next;`: field `next` missing | qualifier macro after `*` | `dialect.rs` | `styles.rs` |
+| 47 | `static TASK_FUNCTION(task, arg) { }`: `task` missing, `arg` indexed as the function and as the caller of all calls inside; junk variable `PRIVILEGED_FUNCTION` | the parser reads the macro as a type | `dialect.rs`; arguments the body uses are parameters | `styles.rs`, `calls.rs` |
+| 48 | K&R functions that return a pointer: parameters not found | not in the grammar | `dialect.rs` | `styles.rs` |
+| 49 | Test and sample folders are not ranked last in workspace symbols | order not applied there | `features.rs` | `prefer.rs` |
 
 Checked and found right: no deadlock between the locks (always filter, then index), the cache is
 replaced in one step, Rust opens files on Windows so that others can write, rename and delete them.
@@ -145,6 +159,36 @@ Real code (`scripts/check_features.py`, clones outside this repository, random i
 declaration, reference, hover, outline and call hierarchy answer compared with a simple reading of
 the files. No wrong place; references identical except in `#error` lines, which the simple reading
 skips. Hover is empty where only the fallback (occurrences) answers F12, as designed.
+
+### Comparison with clang
+`scripts/compare_with_clang.py` lets clang resolve every identifier of real files and asks the server
+for the definition at the same place. No list of names, no hand-made samples; bugs 38-48 were found
+this way. "Not right" = the place clang names is not among the results.
+
+| Project (outside this repository) | Requests | Not right in v0.2.0 | Not right in v1.0.0 | What is left |
+|---|---|---|---|---|
+| FSP, 74 files of `ra/fsp/src` | 29,267 | 2,362 | 33 | 32 libc functions without source, 1 `#if` alternative |
+| lwIP core, api, netif | 16,664 | 632 | 129 | 35 enum constants pasted by X-macros, 94 `#if` alternatives of one file |
+| Lua | 24,559 | 865 | 5 | `#if` alternatives |
+| zlib | 9,952 | 1,519 | 44 | `#if` alternatives |
+| FreeRTOS kernel | 6,365 | 351 | 21 | 20 libc functions, 1 difference in the line counted |
+
+coreutils was used too, but clang lacks its generated headers, so its numbers say little. "`#if`
+alternative": two definitions in one file under `#if`/`#else`; without a build there is no way to know
+which one is active, the first is offered. Speed in this run, definition p95: FSP 11.7 ms → 0.6 ms.
+
+### Task 3: features
+- **Trailing comments in hover**: `///<`, `//!<`, `/**< */`, `/*!< */` for fields, enum constants and
+  macros, over several lines too (`hover.rs`, `trailing_doc_comments`).
+- **Member chains**: `tests/members.rs` with generated device headers (300 CMSIS style units with
+  anonymous unions and `_b` bit fields, 200 `iodefine.h` style units), all with the same field names:
+  every chain must give exactly one result. Also through macros with arguments, function results,
+  conditional and arithmetic expressions and designated initializers.
+- **`cNavLite.preferPaths`** (globs, default `[]`, relative to each workspace folder; a folder name
+  also covers everything below it). Matching files rank first in definition, declaration, workspace
+  symbols, references and call hierarchy. One preferred match = direct jump. A definition in the
+  current file still wins, because it is what the compiler uses. The setting is not part of the cache
+  key: changing it does not re-index (`tests/prefer.rs`).
 
 ## v0.2.0
 

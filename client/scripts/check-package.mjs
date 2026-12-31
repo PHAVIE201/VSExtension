@@ -42,6 +42,7 @@ for (const s of [
   "references.maxResults",
   "workspaceSymbol.maxResults",
   "deprioritizeFolders",
+  "preferPaths",
   "logLevel",
   "cppParser",
   "extraKeywords",

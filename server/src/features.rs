@@ -249,7 +249,8 @@ pub fn workspace_symbols(
     best.sort_unstable_by(|a, b| (a.0, a.1, ix.name_str(a.2)).cmp(&(b.0, b.1, ix.name_str(b.2))));
     let mut out = Vec::new();
     'outer: for (_, _, id) in best {
-        let syms = ix.lookup_id(id);
+        let mut syms = ix.lookup_id(id);
+        syms.sort_by_cached_key(|&i| ix.file_of(i).map(|f| (!f.preferred, f.deprioritized)));
         let has_def = |k: SymKind| {
             syms.iter()
                 .filter_map(|&i| ix.syms.get(i))
@@ -338,6 +339,9 @@ pub struct RefJob {
     pub roots: Vec<Root>,
 }
 
+/// A file to search: rank, path, key.
+type Candidate = ((bool, bool, bool), String, String);
+
 pub fn references(
     job: RefJob,
     ix_lock: &std::sync::RwLock<Index>,
@@ -371,20 +375,13 @@ pub fn references(
             .current_dir
             .as_deref()
             .and_then(|d| ix.dirs.get(d.as_bytes()));
-        let files: Vec<(bool, bool, String, String)> = ix
+        let files: Vec<Candidate> = ix
             .live_files()
             .filter(|(_, f)| {
                 Some(f.key.as_str()) != job.current_key.as_deref()
                     && (f.bloom.may_contain(h) || job.open.iter().any(|o| o.0 == f.key))
             })
-            .map(|(_, f)| {
-                (
-                    Some(f.dir) != dir_id,
-                    f.deprioritized,
-                    f.path.clone(),
-                    f.key.clone(),
-                )
-            })
+            .map(|(_, f)| (f.rank(dir_id), f.path.clone(), f.key.clone()))
             .collect();
         // Declaration sites, to honour includeDeclaration = false.
         let decls: std::collections::HashSet<(String, u32, u32)> = if job.include_declaration {
@@ -408,7 +405,7 @@ pub fn references(
             });
         }
     }
-    for (_, _, path, key) in files {
+    for (_, path, key) in files {
         if out.len() >= job.max || cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -557,6 +554,11 @@ pub struct FallbackJob {
     pub open: Vec<(String, String, std::sync::Arc<String>)>,
     pub roots: Vec<Root>,
     pub def_macros: Vec<Box<[u8]>>,
+    /// The name is a member of the type known by these names, which does not
+    /// have it in the index: a macro may declare it.
+    pub member: Option<Vec<Vec<u8>>>,
+    /// What the index has for the name in other types.
+    pub others: Vec<Location>,
 }
 
 pub const FALLBACK_MAX_RESULTS: usize = 20;
@@ -567,6 +569,45 @@ const FALLBACK_MAX_FILES: usize = 200;
 const FALLBACK_GIVE_UP_FILES: usize = 64;
 const FALLBACK_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Whether the identifier at `at` is declared as a member in the body of a
+/// `#define`, e.g. `state` in
+/// ```c
+/// #define PCB_COMMON(type) \
+///   type *next; \
+///   enum tcp_state state; /* comment */ \
+/// ```
+fn declares_member(text: &[u8], at: usize, len: usize) -> bool {
+    let next = lexer::skip_blank(text, at + len);
+    let ends = match text.get(next) {
+        // The `;` is where the macro is used (`//` starts a comment).
+        None | Some(b'\n' | b'\r' | b'/') => true,
+        Some(b';' | b',' | b'[' | b':') => true,
+        // `u8_t ttl  MORE_MEMBERS`
+        Some(&b) if crate::text::is_ident_start(b) => text[next..]
+            .iter()
+            .take_while(|&&b| crate::text::is_ident_char(b))
+            .all(|b| !b.is_ascii_lowercase()),
+        _ => false,
+    };
+    if !ends {
+        return false;
+    }
+    let Some(def) = crate::resolve::define_at(text, at).filter(|d| d.body < at) else {
+        return false;
+    };
+    let before = text[def.body..at].trim_ascii_end();
+    let word = &before[before
+        .iter()
+        .rposition(|&b| !crate::text::is_ident_char(b))
+        .map_or(0, |p| p + 1)..];
+    let after_type = match before.last() {
+        Some(b'*' | b',') => true,
+        _ => !word.is_empty() && !matches!(word, b"return" | b"goto" | b"else" | b"case"),
+    };
+    let count = |c: u8| before.iter().filter(|&&b| b == c).count();
+    after_type && count(b'(') == count(b')')
+}
+
 /// Top-level occurrences of `name` in `text`: (line, column, class) where
 /// class 0 = the line starts with a definition macro, 1 = other code,
 /// 2 = preprocessor line.
@@ -575,6 +616,7 @@ fn top_level_hits(
     name: &[u8],
     keywords: &KeywordSet,
     def_macros: &[Box<[u8]>],
+    member: bool,
 ) -> Vec<(u32, u32, u8)> {
     let h = hash_bytes(name);
     let mut hits = Vec::new();
@@ -583,6 +625,9 @@ fn top_level_hits(
             hits.push(start);
         }
     });
+    if member {
+        hits.retain(|&s| declares_member(text, s, name.len()));
+    }
     if hits.is_empty() {
         return Vec::new();
     }
@@ -597,7 +642,9 @@ fn top_level_hits(
                 .iter()
                 .position(|&b| !crate::text::is_ident_char(b))
                 .unwrap_or(t.len())];
-            let class = if t.starts_with(b"#") {
+            let class = if member {
+                0
+            } else if t.starts_with(b"#") {
                 2
             } else if def_macros.iter().any(|m| &**m == first) {
                 0
@@ -625,12 +672,18 @@ pub fn fallback_definitions(
     // (class, file order, line, col, uri)
     let mut found: Vec<(u8, usize, u32, u32, String)> = Vec::new();
     if let Some((uri, text)) = &job.current {
-        for (l, c, k) in top_level_hits(text.as_bytes(), name, keywords, &job.def_macros) {
+        for (l, c, k) in top_level_hits(
+            text.as_bytes(),
+            name,
+            keywords,
+            &job.def_macros,
+            job.member.is_some(),
+        ) {
             found.push((k, 0, l, c, uri.clone()));
         }
     }
     let h = hash_bytes(name);
-    let mut files: Vec<(bool, bool, String, String)> = {
+    let mut files: Vec<_> = {
         let ix = match ix_lock.read() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -639,23 +692,28 @@ pub fn fallback_definitions(
             .current_dir
             .as_deref()
             .and_then(|d| ix.dirs.get(d.as_bytes()));
+        // The macro is probably defined near the type.
+        let near: Vec<String> = job
+            .member
+            .iter()
+            .flatten()
+            .flat_map(|t| ix.lookup(t))
+            .filter(|&i| ix.syms.get(i).is_some_and(|s| s.kind().is_tag() && s.def()))
+            .filter_map(|i| ix.file_of(i).map(|f| f.key.clone()))
+            .collect();
         ix.live_files()
             .filter(|(_, f)| {
                 Some(f.key.as_str()) != job.current_key.as_deref()
                     && (f.bloom.may_contain(h) || job.open.iter().any(|o| o.0 == f.key))
             })
             .map(|(_, f)| {
-                (
-                    Some(f.dir) != dir_id,
-                    f.deprioritized,
-                    f.path.clone(),
-                    f.key.clone(),
-                )
+                let rank = (!near.contains(&f.key), f.rank(dir_id));
+                (rank, f.path.clone(), f.key.clone())
             })
             .collect()
     };
     files.sort();
-    for (order, (_, _, path, key)) in files.into_iter().enumerate() {
+    for (order, (_, path, key)) in files.into_iter().enumerate() {
         let best_found = found.iter().filter(|f| f.0 == 0).count();
         if best_found >= FALLBACK_MAX_RESULTS
             || order >= FALLBACK_MAX_FILES
@@ -679,11 +737,16 @@ pub fn fallback_definitions(
                 (&owned[..], path_to_uri(Path::new(&path)))
             }
         };
-        for (l, c, k) in top_level_hits(bytes, name, keywords, &job.def_macros) {
+        for (l, c, k) in
+            top_level_hits(bytes, name, keywords, &job.def_macros, job.member.is_some())
+        {
             found.push((k, order + 1, l, c, uri.clone()));
         }
     }
     found.sort_by_key(|a| (a.0, a.1, a.2, a.3));
+    if found.is_empty() {
+        return job.others;
+    }
     found
         .into_iter()
         .take(FALLBACK_MAX_RESULTS)
@@ -701,7 +764,7 @@ mod tests {
         let m: Vec<Box<[u8]>> = vec![b"DECLARE_IT"[..].into()];
         let t = b"DECLARE_IT(Foo);\nint x = Foo;\nvoid f(void) { Foo(); }\n#ifdef Foo\n#endif\n";
         assert_eq!(
-            top_level_hits(t, b"Foo", &kw, &m),
+            top_level_hits(t, b"Foo", &kw, &m, false),
             vec![(0, 11, 0), (1, 8, 1), (3, 7, 2)]
         );
         assert!(is_keyword(b"return") && !is_keyword(b"Foo"));
@@ -711,6 +774,39 @@ mod tests {
         assert!(is_code_identifier(t, at(b"d;"), &kw));
         assert!(!is_code_identifier(t, at(b"b "), &kw));
         assert!(!is_code_identifier(t, at(b"c\""), &kw));
+    }
+
+    #[test]
+    fn members_in_macro_bodies() {
+        let yes = |t: &str| {
+            let at = t.find('|').unwrap();
+            declares_member(t.replace('|', "").as_bytes(), at, 1)
+        };
+        for t in [
+            "#define A int |x;\n",
+            "#define A int |x",
+            "#define A int |x // last\n",
+            "#define A int |x /* last */\n",
+            "#define A int y; \\\n struct s *|x[3]; \\\n int z\n",
+            "#define A int y, |x : 3;\n",
+            "#define A int |x MORE_MEMBERS\n",
+            "#define A(T) T |x;\r\n",
+        ] {
+            assert!(yes(t), "{t}");
+        }
+        for t in [
+            "int |x;\n",
+            "#define |x int y;\n",
+            "#define A(|x) int y;\n",
+            "#define A y = |x;\n",
+            "#define A return |x;\n",
+            "#define A f(int |x, int y)\n",
+            "#define A |x;\n",
+            "#define A |x y;\n",
+            "#define A\nint |x;\n",
+        ] {
+            assert!(!yes(t), "{t}");
+        }
     }
 
     #[test]

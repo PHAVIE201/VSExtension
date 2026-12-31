@@ -83,6 +83,21 @@ void conditions() {
 }
 
 #[test]
+fn inherited_members_in_cpp() {
+    let f = Fixture::with(&[
+        ("base.hpp", "class Base { public: int level; };\n"),
+        (
+            "m.cpp",
+            "class Unit : public Base { public: int own; };\nint f(Unit *u) { return u->level; }\n",
+        ),
+    ]);
+    let mut l = f.server(json!({}));
+    l.open("m.cpp");
+    goes_to(&mut l, "m.cpp", "u->|level", ("base.hpp", "int |level"));
+    l.shutdown();
+}
+
+#[test]
 fn local_declarations_of_globals_lead_to_the_definition() {
     let f = Fixture::with(&[
         ("g.c", "int g_state;\nvoid tick(void) { }\n"),

@@ -34,7 +34,7 @@ use crate::extract::Parsers;
 use crate::features::{self, FallbackJob, RefJob};
 use crate::hover;
 use crate::indexer::{Cmd, Indexer, Shared};
-use crate::resolve::{self, Mode};
+use crate::resolve::{self, Member, Mode};
 use crate::scan::{self, Root};
 use crate::symbols::SymKind;
 use crate::uri::{path_key, uri_to_path};
@@ -363,14 +363,21 @@ impl Server {
                     .to_string();
                 let pos = p.text_document_position_params.position;
                 let t = std::time::Instant::now();
-                let res = self.goto(&uri, pos, mode);
+                let (res, member) = self.goto(&uri, pos, mode);
                 crate::log_debug!("{method}: {} result(s) in {:?}", res.len(), t.elapsed());
-                if res.is_empty() {
-                    if mode == Mode::Definition && self.shared.cfg.definition_fallback {
-                        if let Some(job) = self.fallback_job(&uri, pos) {
-                            return self.run_fallback(id, job);
+                if (res.is_empty() || matches!(member, Member::Missing(_)))
+                    && mode == Mode::Definition
+                    && self.shared.cfg.definition_fallback
+                {
+                    if let Some(mut job) = self.fallback_job(&uri, pos) {
+                        if let Member::Missing(types) = member {
+                            job.member = Some(types);
                         }
+                        job.others = res;
+                        return self.run_fallback(id, job);
                     }
+                }
+                if res.is_empty() {
                     self.respond(id, Value::Null);
                 } else {
                     self.respond(id, GotoDefinitionResponse::Array(res));
@@ -593,12 +600,13 @@ impl Server {
         uri: &str,
         pos: lsp_types::Position,
         mode: Mode,
-    ) -> Vec<lsp_types::Location> {
+    ) -> (Vec<lsp_types::Location>, Member) {
+        let none = (Vec::new(), Member::Unknown);
         let Some((an, others)) = self.analysis_at(uri, pos) else {
-            return Vec::new();
+            return none;
         };
         let Some(doc) = self.docs.get(uri) else {
-            return Vec::new();
+            return none;
         };
         let ix = self.shared.read();
         let q = resolve::Query {
@@ -691,6 +699,8 @@ impl Server {
             open,
             roots: self.roots.clone(),
             def_macros: self.shared.opts.def_macros.clone(),
+            member: None,
+            others: Vec::new(),
         })
     }
 
@@ -905,7 +915,7 @@ impl Server {
                 .into_iter()
                 .filter(callable)
                 .collect();
-            picked = resolve::rank(all, resolve::Ctx::Ident, Mode::Definition);
+            picked = resolve::rank(all, resolve::Ctx::Ident, Mode::Definition, false);
         }
         picked
             .iter()

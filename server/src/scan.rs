@@ -76,6 +76,7 @@ pub struct Found {
     pub mtime: u64,
     pub size: u64,
     pub deprioritized: bool,
+    pub preferred: bool,
 }
 
 /// What a walk found.
@@ -92,6 +93,7 @@ pub struct FileFilter {
     pub roots: Vec<Root>,
     exts: Vec<String>,
     exclude: GlobSet,
+    prefer: GlobSet,
     deprioritize: Vec<String>,
     pub max_size: u64,
 }
@@ -344,6 +346,7 @@ impl FileFilter {
             roots: unique,
             exts: cfg.file_extensions.clone(),
             exclude: glob_set(&cfg.exclude, "exclude"),
+            prefer: glob_set(&cfg.prefer_paths, "preferPaths"),
             deprioritize: cfg.deprioritize_folders.clone(),
             max_size: cfg.max_file_size(),
         }
@@ -365,12 +368,21 @@ impl FileFilter {
             .any(|d| d.eq_ignore_ascii_case(name))
     }
 
-    fn glob_excluded(&self, rel: &Path, is_dir: bool) -> bool {
-        if self.exclude.is_empty() {
-            return false;
-        }
-        let s = rel.to_string_lossy().replace('\\', "/");
-        self.exclude.is_match(&s) || is_dir && self.exclude.is_match(format!("{s}/"))
+    /// Whether a file matches `preferPaths`, by itself or with one of its
+    /// folders.
+    pub fn is_preferred(&self, path: &Path) -> bool {
+        !self.prefer.is_empty()
+            && self
+                .root_of(&path_key(path))
+                .and_then(|r| r.relative(path))
+                .is_some_and(|rel| self.rel_preferred(&rel))
+    }
+
+    fn rel_preferred(&self, rel: &Path) -> bool {
+        let mut up = rel.ancestors();
+        up.next()
+            .is_some_and(|f| glob_match(&self.prefer, f, false))
+            || up.any(|d| d != Path::new("") && glob_match(&self.prefer, d, true))
     }
 
     pub fn root_of(&self, key: &str) -> Option<&Root> {
@@ -386,7 +398,7 @@ impl FileFilter {
     fn skipped(&self, rel: &Path, name: &str, is_dir: bool, md: Option<&Metadata>) -> bool {
         is_hidden(name, md)
             || is_dir && Self::dir_name_excluded(name)
-            || self.glob_excluded(rel, is_dir)
+            || glob_match(&self.exclude, rel, is_dir)
     }
 
     /// Cheap check, by name only: can this path matter to the index? Used to
@@ -421,6 +433,7 @@ impl FileFilter {
         Some(Found {
             key: path_key(&path),
             deprioritized: crate::index::is_deprioritized(rel, &self.deprioritize),
+            preferred: self.rel_preferred(rel),
             path,
             mtime: mtime_of(md),
             size,
@@ -592,6 +605,15 @@ fn is_ignore_file(name: &str) -> bool {
 }
 
 /// Compile the globs of a setting; invalid ones are logged and dropped.
+/// `rel`: relative to the workspace folder.
+fn glob_match(set: &GlobSet, rel: &Path, is_dir: bool) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let s = rel.to_string_lossy().replace('\\', "/");
+    set.is_match(&s) || is_dir && set.is_match(format!("{s}/"))
+}
+
 fn glob_set(globs: &[String], setting: &str) -> GlobSet {
     let mut b = GlobSetBuilder::new();
     for g in globs {

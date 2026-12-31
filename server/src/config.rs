@@ -58,6 +58,8 @@ pub struct Config {
     pub references: RefConfig,
     pub workspace_symbol: WsConfig,
     pub deprioritize_folders: Vec<String>,
+    /// Globs: matching files come first in all results.
+    pub prefer_paths: Vec<String>,
     pub log_level: String,
     pub cpp_parser: bool,
     pub extra_keywords: Vec<String>,
@@ -98,6 +100,7 @@ impl Default for Config {
             references: RefConfig::default(),
             workspace_symbol: WsConfig::default(),
             deprioritize_folders: DEFAULT_DEPRIORITIZE.iter().map(|s| s.to_string()).collect(),
+            prefer_paths: Vec::new(),
             log_level: "error".into(),
             cpp_parser: true,
             extra_keywords: Vec::new(),
@@ -197,6 +200,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
         self.exclude.retain(|g| !g.trim().is_empty());
+        self.prefer_paths.retain(|g| !g.trim().is_empty());
         self.extra_keywords.retain(|k| !k.trim().is_empty());
         let mut macros: Vec<String> = self
             .definition_macros
@@ -219,7 +223,7 @@ impl Config {
     }
 
     /// Everything that influences the index content; a different value
-    /// invalidates the cache.
+    /// invalidates the cache. (`preferPaths` only influences the order.)
     pub fn fingerprint(&self) -> u64 {
         let mut c = Checksum::default();
         let mut put = |s: &str| {

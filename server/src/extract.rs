@@ -1,5 +1,6 @@
 //! Symbol extraction: tree-sitter for declarations, the lexer for macros.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -194,7 +195,7 @@ pub struct Extracted {
     /// Chunk start offsets (empty unless the file was chunked).
     pub boundaries: Vec<usize>,
     /// `#include` path ranges.
-    pub includes: Vec<std::ops::Range<usize>>,
+    pub includes: Vec<Range<usize>>,
     /// Some chunk could not be parsed (timeout / cancel): only macros and
     /// the other chunks are present.
     pub incomplete: bool,
@@ -204,7 +205,7 @@ pub struct Extracted {
 pub struct Prepared {
     /// `C` or `Cpp`.
     pub lang: Lang,
-    pub includes: Vec<std::ops::Range<usize>>,
+    pub includes: Vec<Range<usize>>,
     pub boundaries: Vec<usize>,
     pub functions: Vec<FnHead>,
 }
@@ -330,21 +331,28 @@ pub fn extract_with(
     }
 }
 
+/// First byte of the type hint of a macro whose value is (a member of) its
+/// k-th argument: `#0.state`. No identifier starts with it.
+pub const PARAM_HINT: u8 = b'#';
+
 fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[MacroDef]) {
     let mut chain = Vec::new();
     for m in macros {
         let name = out.strings.intern(&raw[m.name.clone()]);
         let ty = match &m.ty {
-            Some(r) if !m.fields.is_empty() => {
+            Some(r) => {
                 chain.clear();
-                chain.extend_from_slice(&raw[r.clone()]);
+                match m.param {
+                    // The argument decides (`resolve::Resolver::call_types`).
+                    Some(k) => chain.extend([PARAM_HINT, b'0' + k]),
+                    None => chain.extend_from_slice(&raw[r.clone()]),
+                }
                 for f in &m.fields {
                     chain.push(b'.');
                     chain.extend_from_slice(&raw[f.clone()]);
                 }
                 out.strings.intern(&chain)
             }
-            Some(r) => out.strings.intern(&raw[r.clone()]),
             None => 0,
         };
         let (line, col) = li.position(raw, m.name.start);
@@ -424,6 +432,15 @@ struct Walker<'a> {
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
     (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+}
+
+/// The call that a statement (or what is left of it) consists of.
+pub(crate) fn call_in<'t>(stmt: Node<'t>) -> Option<Node<'t>> {
+    let call = match stmt.kind() {
+        "expression_statement" => named_children(stmt).next()?,
+        _ => stmt,
+    };
+    (call.kind() == "call_expression").then_some(call)
 }
 
 fn fields<'t>(n: Node<'t>, field: &'static str) -> Vec<Node<'t>> {
@@ -562,10 +579,13 @@ impl<'a> Walker<'a> {
                         self.function_def(child, container)
                     }
                 }
-                "expression_statement" => {
-                    let body = kids
-                        .get(i + 1)
+                // Without `;` only the call may be left.
+                "expression_statement" | "call_expression" => {
+                    let body = kids[i + 1..]
+                        .iter()
                         .copied()
+                        .chain(node.next_named_sibling().filter(|_| node.is_error()))
+                        .find(|n| n.kind() != "comment")
                         .filter(|n| n.kind() == "compound_statement");
                     self.macro_statement(child, body);
                 }
@@ -734,8 +754,23 @@ impl<'a> Walker<'a> {
     /// Emit the identifier arguments of a definition-like macro invocation
     /// as `MacroDecl` symbols (the last one is the "definition", the others
     /// are references such as the group of a test). Returns the id of the
-    /// last one.
-    fn macro_args(&mut self, mac: u32, args: &[Node], full_start: usize, full_end: usize) -> u32 {
+    /// "definition". Trailing arguments that the body uses are parameters,
+    /// unless the macro is one of `definitionMacros`:
+    /// `TASK_FUNCTION(task, args) { use(args); }`.
+    fn macro_args(
+        &mut self,
+        mac: u32,
+        args: &[Node],
+        body: Option<Node>,
+        full: Range<usize>,
+    ) -> u32 {
+        let mut args = args;
+        while let ([_, .., last], Some(b)) = (args, body) {
+            if !self.uses(b, self.text(*last)) {
+                break;
+            }
+            args = &args[..args.len() - 1];
+        }
         let mut last = 0;
         for (k, a) in args.iter().enumerate() {
             let primary = k + 1 == args.len();
@@ -745,22 +780,42 @@ impl<'a> Walker<'a> {
                 primary,
                 mac,
                 0,
-                full_start,
-                full_end,
+                full.start,
+                full.end,
             );
         }
         last
     }
 
+    /// Whether `body` uses `name` as a variable. A call does not count:
+    /// `TEST(Group, Can_Init) { Can_Init(); }`.
+    fn uses(&self, body: Node, name: &[u8]) -> bool {
+        let start = body.start_byte();
+        let mut used = false;
+        for p in memchr::memmem::find_iter(self.text(body), name).take(100) {
+            let r = start + p..start + p + name.len();
+            let Some(n) = body
+                .descendant_for_byte_range(r.start, r.end)
+                .filter(|n| n.byte_range() == r && n.kind() == "identifier")
+            else {
+                continue;
+            };
+            if n.parent().is_some_and(|c| {
+                c.kind() == "call_expression" && c.child_by_field_name("function") == Some(n)
+            }) {
+                return false;
+            }
+            used = true;
+        }
+        used
+    }
+
     /// Top-level `MACRO(a, b);` or `MACRO(a, b) { ... }` (tree-sitter-c sees
     /// a call statement, optionally followed by a block).
     fn macro_statement(&mut self, stmt: Node, body: Option<Node>) {
-        let Some(call) = named_children(stmt).next() else {
+        let Some(call) = call_in(stmt) else {
             return;
         };
-        if call.kind() != "call_expression" {
-            return;
-        }
         let (Some(f), Some(arglist)) = (
             call.child_by_field_name("function"),
             call.child_by_field_name("arguments"),
@@ -789,7 +844,7 @@ impl<'a> Walker<'a> {
         }
         let mac = self.intern(name);
         let end = body.map_or(stmt.end_byte(), |b| b.end_byte());
-        let primary = self.macro_args(mac, &args, stmt.start_byte(), end);
+        let primary = self.macro_args(mac, &args, body.filter(|_| !listed), stmt.start_byte()..end);
         if let Some(b) = body {
             self.calls(b, primary);
         }
@@ -841,12 +896,14 @@ impl<'a> Walker<'a> {
             _ => return false,
         };
         let name = self.text(mac);
-        if !self.is_def_macro_name(name) && !self.opts.macro_heuristic {
+        let listed = self.is_def_macro_name(name);
+        if !listed && !self.opts.macro_heuristic {
             return false;
         }
         let mac_id = self.intern(name);
-        let primary = self.macro_args(mac_id, &args, node.start_byte(), node.end_byte());
-        if let Some(b) = node.child_by_field_name("body") {
+        let body = node.child_by_field_name("body");
+        let primary = self.macro_args(mac_id, &args, body.filter(|_| !listed), node.byte_range());
+        if let Some(b) = body {
             self.calls(b, primary);
         }
         true
@@ -1086,7 +1143,9 @@ impl<'a> Walker<'a> {
         };
         for d in decls {
             if let Some((name, _, _)) = declarator_name(d) {
-                if name.kind() == "primitive_type" {
+                // The grammar knows `uint8_t`, `size_t`, `bool`, ... as
+                // built-in types, but somebody has to declare them.
+                if name.kind() == "primitive_type" && !is_standard_typedef(self.text(name)) {
                     continue;
                 }
                 let own = self.text(name).to_vec();
@@ -1100,6 +1159,12 @@ impl<'a> Walker<'a> {
             }
         }
     }
+}
+
+/// Names the grammar takes for built-in types although they are declared in
+/// a header.
+fn is_standard_typedef(name: &[u8]) -> bool {
+    name == b"bool" || name.ends_with(b"_t")
 }
 
 fn find_function_declarator(n: Node, depth: usize) -> Option<Node> {
