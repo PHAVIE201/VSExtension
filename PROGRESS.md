@@ -8,8 +8,8 @@ Development log: decisions, measurements and review notes. Newest version first.
 | Task | Status |
 |---|---|
 | 1. Bare macros lose the next declaration | ✅ done |
-| 2. Bug hunt | ⏳ next |
-| 3. Features (trailing doc comments, member chains, `preferPaths`) | – |
+| 2. Bug hunt | ✅ done |
+| 3. Features (trailing doc comments, member chains, `preferPaths`) | ⏳ next |
 | 4. Optimization (v0.2.0 vs v1.0.0) | – |
 | 5. Hardening | – |
 | 6. Final review, release docs, PR | – |
@@ -54,6 +54,97 @@ github.com/renesas/fsp kept outside this repository; "missing" = found by the sc
 `extraKeywords: ["FSP_HEADER", "FSP_FOOTER"]`; both settings now give identical numbers.
 Also compared, symbol by symbol, with v0.2.0 on zlib, coreutils, lwIP, FreeRTOS, CMSIS 5, CppUTest,
 GoogleTest and Lua (all outside this repository).
+
+### Rule Zero: the user's repository is never changed
+**a) Every write, process start and VS Code API that changes something** (printed by
+`python3 scripts/check_rule_zero.py --list`; everything else in `server/src` and `client/src` only
+reads):
+
+| Where | Call | Why it is allowed |
+|---|---|---|
+| `server/src/storage.rs` | `fs::create_dir_all` | creates `storageUri`, after the check that it is outside every workspace folder |
+| | `File::create_new` | the temporary cache file `c-nav-lite.index.<pid>.tmp` in `storageUri` |
+| | `fs::rename` | temporary file → `c-nav-lite.index` in `storageUri` |
+| | `fs::remove_file` | these two file names in `storageUri` only |
+| `client/src/storage.ts` | `fs.unlinkSync` | Clear Cache while no server runs: `c-nav-lite.index` in `storageUri` only |
+| `client/src/extension.ts` | `spawn(bin, ["--stdio"], { shell: false })` | the extension's own server, the only process |
+
+VS Code write APIs used (`applyEdit`, `WorkspaceEdit`, `workspace.fs`, `TextEditor.edit`, `save`,
+`WorkspaceConfiguration.update`, `onWill...`, edit providers): **none**. The language client library
+would apply edits a server asks for; the server never does, and the client answers such a request
+with "not applied" (`refuseEdits`).
+
+**b)** `storage.rs` compares real paths (links resolved) before anything is created and before every
+write, refuses a folder inside a workspace folder and a workspace folder that cannot be resolved, and
+is checked again when workspace folders change. Tests: 7 unit tests in `storage.rs`,
+`tests/safety.rs` (`storage_inside_workspace_is_refused`), 3 in `client/test/storage.test.mjs`.
+
+**c)** `scripts/check_rule_zero.py` runs in CI on both systems. File system calls are checked against
+a list of allowed ones, so an unknown call fails, too; new dependencies fail until they are added to
+the list. `--self-test` proves that 43 kinds of violations are found.
+
+**d)** `client/test/e2e` starts a real VS Code (Linux: stable and 1.82.0; Windows: stable) with the
+packaged extension on a throw-away workspace with `.git`, `.vscode`, hidden, ignored, read-only and
+temporary files. It uses every feature on every identifier, edits without saving, all commands, all
+settings, crashes the server four times, rebuilds, then compares paths, SHA-256, sizes, modes,
+owners, link counts, file ids, mtime, **ctime** (changes with any write, rename, chmod or `touch`)
+and, on Windows, attributes. `tests/safety.rs` does the same for the server alone.
+
+**e)** `tests/updates.rs` (`files_can_be_changed_renamed_and_deleted_while_indexing`) and the
+`updates` suite of the end-to-end tests, both on Windows and Linux.
+
+Removed because of Rule Zero: the client of v0.2.0 made the server binary executable (`chmod`) if an
+installer had dropped the bit. That is a write outside `storageUri`; now the log says what to do.
+
+### Task 2: bug table
+"Red" = the test was run against v0.2.0 and failed there.
+
+| # | Symptom | Cause | Fix | Test (red on v0.2.0 unless noted) |
+|---|---|---|---|---|
+| 1 | F12 on `FSP_SUCCESS` finds nothing; junk symbol `typedef` | bare macro in front of a declaration breaks the parse | `dialect.rs` | `macros.rs`, `dialect.rs` |
+| 2 | Register fields indexed as `uint32_t` | `__IOM uint32_t CTRL;`: qualifier macro read as the type | `dialect.rs` | `dialect.rs` |
+| 3 | Functions lost around `#if` in a header, body or argument list | both branches reach the parser and the braces do not match | keep one branch, remember the other names | `dialect.rs` |
+| 4 | `lua_State *(lua_newthread)(...)`, `API type_t (name)(...)`, `f OF((args))` not found or read as variables | ambiguous without knowing the types | parentheses dropped before parsing | `dialect.rs` |
+| 5 | C++ headers named `.h`: methods and classes missing, junk `public` | always parsed as C | C++ if the file uses it outside `#ifdef __cplusplus` | `cpp_headers_named_h`, `lexer.rs` |
+| 6 | F12, hover, references dead on names the parser never sees (removed macros) | they were blanked before the lookup | fall back to the raw text | `macros.rs` |
+| 7 | `#define /* c */ X`, `#define \` + newline, parameter lists over several lines: macro missing or without type | directive ended at the first line | `lexer.rs` | `defines_in_every_notation` |
+| 8 | C++ raw strings and strings continued with `\` + CRLF: rest of the file misread | not known to the lexer | `lexer.rs` | `literals_that_span_lines` |
+| 9 | `int x @ REG_ADDR;` (IAR): `REG_ADDR` missing from references | blanked before it was reported | `lexer.rs` | `placement_addresses_are_identifiers` |
+| 10 | UTF-8 files with BOM: column off by one in line 1; UTF-16 files not indexed | bytes read as they are | decode by BOM | `byte_order_marks` |
+| 11 | K&R parameters, C++ default arguments, range-for, catch, conditions, lambdas, variables under `case`: jump to a global of another file | not known as scopes | `find_local` | `scopes.rs` |
+| 12 | A local `extern int x;` or prototype hides the definition | treated like a local variable | used only if nothing else is found | `scopes.rs` |
+| 13 | Parameter of a function-like macro: jump to an unrelated global | directives had no scope | `macro_param` | `scopes.rs` |
+| 14 | Enum constants, types and fields declared inside a function not found | bodies searched for calls only | index them (not in the outline) | `scopes.rs` |
+| 15 | `obj.method()` prefers fields of other types; `R_CAN(n)->CFG` offers every `CFG` | methods and macros with arguments not resolved | `resolve.rs` | `scopes.rs` |
+| 16 | Wrong lines when another open file has unsaved changes (definition, hover, symbols, calls, references) | index used although the text differs | live text of every changed document | `editing.rs` |
+| 17 | References miss new uses in unsaved files | skipped by the bloom filter of the saved file | open documents are always searched | `editing.rs` |
+| 18 | Old hover text after closing and reopening a file | cache key was the document version, which starts over | own counter | `editing.rs` |
+| 19 | Half a file indexed after Rebuild or a settings change during indexing | an aborted parse was stored as complete | aborted results are dropped | `updates.rs` |
+| 20 | Symbols of a file disappear while a compiler or git holds it | a failed read counted as "deleted" | keep the old entry, retry 5 times | `updates.rs` |
+| 21 | Adding and removing workspace folders quickly: one change lost | the new list was built from the indexer's old one | the server keeps the list | `updates.rs` |
+| 22 | A folder copied, moved or renamed is not indexed | only events of single files were handled | folders are walked; client watches creations | `updates.rs`, e2e |
+| 23 | Changed `.gitignore` has no effect until a rebuild | rules read once | full comparison when an ignore file changes | `updates.rs`, e2e |
+| 24 | No update at all while a long build writes files | every event restarted the 300 ms wait, in the server and in the client library; the library can also drop events while sending | at most 2 s; own collection of events in `watch.ts` | `updates.rs` |
+| 25 | Files changed in the first seconds after a window opened stay old | VS Code starts watching after the extension started | folders compared again 10 s later | e2e |
+| 26 | `.gitignore` that is a link was followed; `.git` file could point outside | library behaviour | own reader, never through links | `scan.rs` (not run on v0.2.0) |
+| 27 | `C:\Repo` and `c:\repo` treated as different folders | string comparison | compare normalized paths | `scan.rs`, Windows part in CI (not run on v0.2.0) |
+| 28 | `*.C`, `*.H` changes not noticed | watcher patterns are case-sensitive | `[cC]` patterns | e2e |
+| 29 | Status bar stays at "indexing" after an internal error; no index if a thread cannot start | not handled | status reset, fallback to one thread | review only |
+| 30 | A reference search cannot be cancelled and blocks hover; an error in it leaves the request unanswered | one worker without cancellation | two workers, one answer per request in every case | `server.rs` unit tests |
+| 31 | One invalid setting resets all settings | the whole object was rejected | read value by value | `config.rs` |
+| 32 | Two servers or none after quick settings changes | start and stop could overlap | queue | e2e (passed or failed by chance on v0.2.0) |
+| 33 | Rebuild Index does nothing after repeated crashes | the dead client was kept | starts a new server | e2e |
+| 34 | Server binary that cannot be started: uncaught exception in the extension host | no `error` listener | reported in the log and status bar | review only |
+| 35 | The storage folder was created before it was checked | order | `storage.rs` | `storage.rs` |
+
+Checked and found right: no deadlock between the locks (always filter, then index), the cache is
+replaced in one step, Rust opens files on Windows so that others can write, rename and delete them.
+
+Real code (`scripts/check_features.py`, clones outside this repository, random identifiers): FSP
+`ra/fsp/inc` and lwIP, 400 identifiers each, and all of `ra/fsp` with 150: every definition,
+declaration, reference, hover, outline and call hierarchy answer compared with a simple reading of
+the files. No wrong place; references identical except in `#error` lines, which the simple reading
+skips. Hover is empty where only the fallback (occurrences) answers F12, as designed.
 
 ## v0.2.0
 

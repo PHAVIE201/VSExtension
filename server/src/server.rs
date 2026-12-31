@@ -1114,3 +1114,83 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn answer(rx: &crossbeam_channel::Receiver<Message>) -> (RequestId, Result<Value, i32>) {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Message::Response(r)) => (r.id, r.result.ok_or(r.error.map_or(0, |e| e.code))),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_request_gets_exactly_one_answer() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new("test", out.clone());
+        let (started_tx, started) = crossbeam_channel::bounded(1);
+        // Runs until it is cancelled.
+        w.run(
+            &out,
+            1.into(),
+            Box::new(move |flag| {
+                let _ = started_tx.send(());
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Value::Null
+            }),
+        );
+        w.run(&out, 2.into(), Box::new(|_| unreachable!("cancelled")));
+        w.run(&out, 3.into(), Box::new(|_| panic!("a bug (expected)")));
+        w.run(&out, 4.into(), Box::new(|_| serde_json::json!("done")));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        w.cancel(&2.into());
+        w.cancel(&1.into());
+        let cancelled = ErrorCode::RequestCanceled as i32;
+        assert_eq!(answer(&rx), (1.into(), Err(cancelled)));
+        assert_eq!(answer(&rx), (2.into(), Err(cancelled)));
+        assert_eq!(
+            answer(&rx),
+            (3.into(), Err(ErrorCode::InternalError as i32))
+        );
+        assert_eq!(answer(&rx), (4.into(), Ok("done".into())));
+        w.stop();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stopping_does_not_wait_for_long_searches() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new("test", out.clone());
+        for i in 0..3 {
+            w.run(
+                &out,
+                i.into(),
+                Box::new(|flag| {
+                    while !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Value::Null
+                }),
+            );
+        }
+        w.stop();
+        assert_eq!(rx.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn works_without_a_thread() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let w = Worker {
+            tx: None,
+            handle: None,
+            cancel: Arc::default(),
+        };
+        w.run(&out, 7.into(), Box::new(|_| serde_json::json!(1)));
+        assert_eq!(answer(&rx), (7.into(), Ok(1.into())));
+    }
+}
