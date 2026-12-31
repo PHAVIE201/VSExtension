@@ -11,8 +11,10 @@
 //!   blanked, `#pragma asm ... #pragma endasm` blocks are blanked and the
 //!   AUTOSAR compiler-abstraction macros (`FUNC(void, CODE) f(...)`,
 //!   `VAR(uint8, X) v`, `P2VAR(T, A, B) p`, ...) are rewritten in place to the
-//!   plain C they stand for;
-//! * optional split points for parsing huge files in chunks.
+//!   plain C they stand for.
+//!
+//! What cannot be decided from single tokens (unknown macros, conditionals in
+//! the middle of a declaration, ...) is left to [`crate::dialect`].
 
 use std::ops::Range;
 
@@ -186,15 +188,6 @@ pub struct ScanResult {
     /// Byte range of the path inside `#include "..."` / `<...>`.
     pub includes: Vec<Range<usize>>,
     pub edits: Vec<Edit>,
-    /// Chunk split offsets (start of a line at top level), if requested.
-    pub boundaries: Vec<usize>,
-}
-
-pub struct ScanOptions<'a> {
-    pub keywords: &'a KeywordSet,
-    /// Compute chunk boundaries of about this many bytes and blank
-    /// conditional directives (huge files). 0 = off.
-    pub chunk_size: usize,
 }
 
 const QUALIFIERS: &[&[u8]] = &[
@@ -229,6 +222,16 @@ enum Dir {
     Other,
 }
 
+/// What the last tokens of the code say about a following `{`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    None,
+    /// `extern`
+    Extern,
+    /// `extern "C"` or `namespace ...`: the block does not nest.
+    Block,
+}
+
 /// Body token of a `#define`, for the type hint.
 #[derive(Clone)]
 enum BodyTok {
@@ -239,11 +242,11 @@ enum BodyTok {
 /// Scan `text`. `on_ident` is called with every identifier (for the
 /// references bloom filter): `(identifier, hash, offset, brace depth)`. The
 /// depth is that of the surrounding code (0 = top level), also inside
-/// directives.
+/// directives; `extern "C" {` and `namespace x {` do not count.
 #[allow(unused_assignments)]
 pub fn scan(
     text: &[u8],
-    opts: &ScanOptions,
+    keywords: &KeywordSet,
     mut on_ident: impl FnMut(&[u8], u64, usize, u32),
 ) -> ScanResult {
     let mut r = ScanResult::default();
@@ -256,25 +259,21 @@ pub fn scan(
     let mut cur_macro: Option<MacroDef> = None;
     let mut body: Vec<BodyTok> = Vec::new();
     let mut asm_start: Option<usize> = None;
-    let mut blank_dir_line = false;
-    let mut brace = 0i64;
-    let mut paren = 0i64;
-    let mut last_sig: u8 = b';';
-    let mut last_boundary = 0usize;
+    let mut brace = 0u32;
+    // Depth at every open `#if`: its branches are alternatives.
+    let mut conds: Vec<u32> = Vec::new();
+    // Depths at which a transparent block (`extern "C" {`) was opened.
+    let mut transparent: Vec<u32> = Vec::new();
+    let mut lead = Lead::None;
 
     macro_rules! end_directive {
-        ($end:expr) => {{
+        () => {{
             if let Some(mut m) = cur_macro.take() {
                 m.ty = type_hint(text, &body);
                 r.macros.push(m);
             }
             body.clear();
-            if blank_dir_line {
-                r.edits.push(Edit::Blank(dir_start..$end));
-                blank_dir_line = false;
-            }
             dir = Dir::None;
-            last_sig = b';';
         }};
     }
 
@@ -285,26 +284,15 @@ pub fn scan(
                 i += 1;
             }
             b'\n' | b'\r' => {
-                let line_end = i;
                 i += if b == b'\r' && i + 1 < n && text[i + 1] == b'\n' {
                     2
                 } else {
                     1
                 };
                 if dir != Dir::None {
-                    end_directive!(line_end);
+                    end_directive!();
                 }
                 at_line_start = true;
-                if opts.chunk_size > 0
-                    && brace == 0
-                    && paren == 0
-                    && (last_sig == b';' || last_sig == b'}')
-                    && i - last_boundary >= opts.chunk_size
-                    && i < n
-                {
-                    r.boundaries.push(i);
-                    last_boundary = i;
-                }
             }
             b'\\' => {
                 // Line continuation: skip backslash + newline.
@@ -358,11 +346,14 @@ pub fn scan(
                 if dir == Dir::Include && b == b'"' && dir_tokens == 0 {
                     r.includes.push(i + 1..end.saturating_sub(1).max(i + 1));
                 }
-                if dir == Dir::None || dir == Dir::Define {
-                    last_sig = b'"';
-                }
                 if dir != Dir::None {
                     dir_tokens += 1;
+                } else {
+                    lead = if lead == Lead::Extern {
+                        Lead::Block
+                    } else {
+                        Lead::None
+                    };
                 }
                 at_line_start = false;
                 i = end;
@@ -395,11 +386,14 @@ pub fn scan(
                     _ => Dir::Other,
                 };
                 match name {
-                    b"if" | b"ifdef" | b"ifndef" | b"elif" | b"else" | b"endif" | b"elifdef"
-                    | b"elifndef"
-                        if opts.chunk_size > 0 =>
-                    {
-                        blank_dir_line = true;
+                    b"if" | b"ifdef" | b"ifndef" => conds.push(brace),
+                    b"elif" | b"else" | b"elifdef" | b"elifndef" => {
+                        if let Some(&d) = conds.last() {
+                            brace = d;
+                        }
+                    }
+                    b"endif" => {
+                        conds.pop();
                     }
                     b"pragma" => {
                         let mut k = j;
@@ -440,12 +434,7 @@ pub fn scan(
                             k += 1;
                         }
                         let fl = k < n && text[k] == b'(';
-                        on_ident(
-                            &text[s..k],
-                            crate::hash::hash_bytes(&text[s..k]),
-                            s,
-                            brace.clamp(0, u32::MAX as i64) as u32,
-                        );
+                        on_ident(&text[s..k], crate::hash::hash_bytes(&text[s..k]), s, brace);
                         cur_macro = Some(MacroDef {
                             name: s..k,
                             function_like: fl,
@@ -477,16 +466,20 @@ pub fn scan(
                     && matches!(&text[s..i], b"L" | b"u" | b"U" | b"u8")
                 {
                     i = skip_quoted(text, i);
-                    last_sig = b'"';
                     continue;
                 }
                 let ident = &text[s..i];
                 let h = crate::hash::hash_bytes(ident);
-                on_ident(ident, h, s, brace.clamp(0, u32::MAX as i64) as u32);
+                on_ident(ident, h, s, brace);
                 match dir {
                     Dir::None => {
-                        last_sig = b'a';
-                        if let Some(kind) = opts.keywords.lookup(ident, h) {
+                        lead = match ident {
+                            b"extern" => Lead::Extern,
+                            b"namespace" => Lead::Block,
+                            _ if lead == Lead::Block => Lead::Block,
+                            _ => Lead::None,
+                        };
+                        if let Some(kind) = keywords.lookup(ident, h) {
                             i = neutralize(text, s, i, kind, &mut r.edits);
                         }
                     }
@@ -503,7 +496,7 @@ pub fn scan(
                 at_line_start = false;
                 i = skip_number(text, i);
                 if dir == Dir::None {
-                    last_sig = b'0';
+                    lead = Lead::None;
                 } else {
                     dir_tokens += 1;
                     if dir == Dir::Define && body.len() < 64 {
@@ -529,13 +522,17 @@ pub fn scan(
                 at_line_start = false;
                 if dir == Dir::None {
                     match b {
-                        b'{' => brace += 1,
-                        b'}' => brace = (brace - 1).max(0),
-                        b'(' => paren += 1,
-                        b')' => paren = (paren - 1).max(0),
+                        b'{' if lead == Lead::Block => transparent.push(brace),
+                        b'{' => brace = brace.saturating_add(1),
+                        b'}' if transparent.last() == Some(&brace) => {
+                            transparent.pop();
+                        }
+                        b'}' => brace = brace.saturating_sub(1),
                         _ => {}
                     }
-                    last_sig = b;
+                    if b != b':' {
+                        lead = Lead::None;
+                    }
                 } else {
                     dir_tokens += 1;
                     if dir == Dir::Define && body.len() < 64 {
@@ -547,19 +544,45 @@ pub fn scan(
         }
     }
     if dir != Dir::None {
-        end_directive!(n);
+        end_directive!();
     }
     r
 }
 
+/// Whether the declaration that ended before `i` is followed by more
+/// declarations and then `{`: the parameter declarations of a K&R function.
+pub(crate) fn knr_params_follow(text: &[u8], i: usize) -> bool {
+    let mut p = i;
+    let limit = (i + 4096).min(text.len());
+    for _ in 0..32 {
+        p = skip_ws(text, p);
+        if text.get(p) == Some(&b'{') {
+            return true;
+        }
+        while p < limit && !matches!(text[p], b';' | b'{' | b'}' | b'=' | b'#' | b'"') {
+            p = if text[p] == b'/' {
+                skip_ws(text, p).max(p + 1)
+            } else {
+                p + 1
+            };
+        }
+        if p >= limit || text[p] != b';' {
+            return false;
+        }
+        p += 1;
+    }
+    false
+}
+
 /// Skip a quoted literal starting at `i` (the quote). Stops at an unescaped
 /// matching quote or at an unescaped line end. Returns the index after it.
-fn skip_quoted(text: &[u8], i: usize) -> usize {
+pub(crate) fn skip_quoted(text: &[u8], i: usize) -> usize {
     let q = text[i];
     let n = text.len();
     let mut j = i + 1;
     while j < n {
         match text[j] {
+            b'\\' if text[j + 1..].starts_with(b"\r\n") => j += 3,
             b'\\' => j += 2,
             b'\n' | b'\r' => return j,
             c if c == q => return j + 1,
@@ -569,7 +592,7 @@ fn skip_quoted(text: &[u8], i: usize) -> usize {
     n
 }
 
-fn skip_number(text: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_number(text: &[u8], mut i: usize) -> usize {
     let n = text.len();
     while i < n {
         let c = text[i];
@@ -593,7 +616,7 @@ fn skip_number(text: &[u8], mut i: usize) -> usize {
 
 /// Skip whitespace and comments (not line breaks inside directives: callers
 /// only use this in code context).
-fn skip_ws(text: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_ws(text: &[u8], mut i: usize) -> usize {
     let n = text.len();
     while i < n {
         match text[i] {
@@ -809,14 +832,7 @@ mod tests {
 
     fn run(src: &str) -> (ScanResult, Vec<u8>) {
         let kw = KeywordSet::default();
-        let r = scan(
-            src.as_bytes(),
-            &ScanOptions {
-                keywords: &kw,
-                chunk_size: 0,
-            },
-            |_, _, _, _| {},
-        );
+        let r = scan(src.as_bytes(), &kw, |_, _, _, _| {});
         let mut buf = src.as_bytes().to_vec();
         apply_edits(&mut buf, &r.edits);
         (r, buf)
@@ -913,80 +929,55 @@ mod tests {
     }
 
     #[test]
-    fn chunk_boundaries_at_top_level() {
-        let mut src = String::new();
-        for i in 0..200 {
-            src.push_str(&format!(
-                "struct s{i} {{\n  int a;\n  int b;\n}};\n#ifdef X\nint v{i};\n#endif\n"
-            ));
-        }
-        let kw = KeywordSet::default();
-        let r = scan(
-            src.as_bytes(),
-            &ScanOptions {
-                keywords: &kw,
-                chunk_size: 500,
-            },
-            |_, _, _, _| {},
-        );
-        assert!(r.boundaries.len() > 5);
-        for &b in &r.boundaries {
-            let before = &src[..b];
-            assert!(
-                before.ends_with("};\n")
-                    || before.ends_with(";\n")
-                    || before.ends_with("#endif\n")
-                    || before.ends_with("#ifdef X\n"),
-                "{:?}",
-                &before[before.len() - 10..]
-            );
-            // never inside a struct body
-            assert_eq!(before.matches('{').count(), before.matches('}').count());
-        }
-        // conditionals are blanked in chunk mode
-        assert!(r.edits.iter().any(|e| matches!(e, Edit::Blank(_))));
-    }
-
-    #[test]
     fn identifiers_reported_without_comments_and_strings() {
         let kw = KeywordSet::default();
         let src = b"int foo; /* bar */ // baz\n char *s = \"qux\"; L'x'; 0x1F; 1e+5f;";
         let mut ids = Vec::new();
-        scan(
-            src,
-            &ScanOptions {
-                keywords: &kw,
-                chunk_size: 0,
-            },
-            |i, _, _, _| ids.push(String::from_utf8_lossy(i).into_owned()),
-        );
+        scan(src, &kw, |i, _, _, _| {
+            ids.push(String::from_utf8_lossy(i).into_owned())
+        });
         assert_eq!(ids, vec!["int", "foo", "char", "s"]);
         let mut depths = Vec::new();
         scan(
             b"int a; void f(void) { int b; { c; } }\n#define D\nint e;",
-            &ScanOptions {
-                keywords: &kw,
-                chunk_size: 0,
-            },
+            &kw,
             |i, _, _, d| depths.push((String::from_utf8_lossy(i).into_owned(), d)),
         );
         let get = |n: &str| depths.iter().find(|x| x.0 == n).unwrap().1;
         assert_eq!((get("a"), get("f"), get("b"), get("c")), (0, 0, 1, 2));
         assert_eq!((get("D"), get("e")), (0, 0));
+        // Wrappers do not nest, `#if` branches are alternatives.
+        let mut depths = Vec::new();
+        scan(
+            b"extern \"C\" {\nint a;\nvoid f(void) {\n#if X\nif (b) {\n#else\nif (c) {\n#endif\nd; } }\nint e;\n}\nnamespace n::m { int g; void h() { i; } }\nint j;",
+            &kw,
+            |i, _, _, d| depths.push((String::from_utf8_lossy(i).into_owned(), d)),
+        );
+        let get = |n: &str| depths.iter().rfind(|x| x.0 == n).unwrap().1;
+        for (name, want) in [("a", 0), ("f", 0), ("b", 1), ("c", 1), ("d", 2), ("e", 0)] {
+            assert_eq!(get(name), want, "{name}");
+        }
+        for (name, want) in [("g", 0), ("h", 0), ("i", 1), ("j", 0)] {
+            assert_eq!(get(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn knr_lookahead() {
+        let yes = |s: &str| knr_params_follow(s.as_bytes(), 0);
+        assert!(yes("\n{"));
+        assert!(yes(" /* c */ int (*b)(int); // x\n register c, d; {"));
+        assert!(!yes("\nint b;\nvoid f(void) {"));
+        assert!(!yes("\nint b;\n"));
+        assert!(!yes(""));
+        assert!(!yes("struct s { int a; };"));
     }
 
     #[test]
     fn user_keywords() {
         let kw = KeywordSet::new(&["MY_ATTR".into(), "SECTION()".into()], true);
         let src = b"MY_ATTR SECTION(\".x\") void f(void);";
-        let r = scan(
-            src,
-            &ScanOptions {
-                keywords: &kw,
-                chunk_size: 0,
-            },
-            |_, _, _, _| {},
-        );
+        let r = scan(src, &kw, |_, _, _, _| {});
         let mut buf = src.to_vec();
         apply_edits(&mut buf, &r.edits);
         assert_eq!(&buf, b"                      void f(void);");

@@ -55,6 +55,39 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// A workspace with just these files (path relative to the root, text).
+    pub fn with(files: &[(&str, &str)]) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = canonical(&root);
+        let storage = tmp.path().join("storage");
+        let f = Fixture {
+            _tmp: tmp,
+            root,
+            storage,
+        };
+        for (rel, text) in files {
+            f.write(rel, text.as_bytes());
+        }
+        f
+    }
+
+    pub fn write(&self, rel: &str, text: &[u8]) {
+        let p = self.root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// Server with default settings plus `opts`, index complete.
+    pub fn server(&self, opts: Value) -> Lsp {
+        let mut l = Lsp::start(&self.root, Some(&self.storage), opts);
+        l.wait_ready();
+        l
+    }
+}
+
 /// `canonicalize` without the Windows `\\?\` prefix.
 pub fn canonical(p: &Path) -> PathBuf {
     let c = std::fs::canonicalize(p).unwrap();

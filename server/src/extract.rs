@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
+use crate::dialect::{self, FnHead};
 use crate::hash::BuildIdHasher;
-use crate::lexer::{self, KeywordSet, ScanOptions};
+use crate::lexer::{self, KeywordSet, MacroDef};
 use crate::symbols::{Bloom, Interner, SymKind};
 use crate::text::LineIndex;
 
@@ -192,6 +193,41 @@ pub struct Extracted {
     pub incomplete: bool,
 }
 
+/// What the lexical passes found in a file.
+pub struct Prepared {
+    pub includes: Vec<std::ops::Range<usize>>,
+    pub boundaries: Vec<usize>,
+    pub functions: Vec<FnHead>,
+}
+
+/// Make `buf` digestible for tree-sitter, in place: no byte moves, only
+/// ASCII characters other than line breaks are overwritten. `on_ident` gets
+/// the hash of every identifier and `on_macros` every `#define`, both of the
+/// original text.
+pub fn prepare(
+    buf: &mut [u8],
+    lang: Lang,
+    opts: &ExtractOptions,
+    mut on_ident: impl FnMut(u64),
+    on_macros: impl FnOnce(&[u8], &[MacroDef]),
+) -> Prepared {
+    let chunk_size = if buf.len() > CHUNK_THRESHOLD {
+        CHUNK_SIZE
+    } else {
+        0
+    };
+    let scan = lexer::scan(buf, &opts.keywords, |_, h, _, _| on_ident(h));
+    on_macros(buf, &scan.macros);
+    lexer::apply_edits(buf, &scan.edits);
+    let d = dialect::analyze(buf, lang == Lang::Cpp, chunk_size);
+    lexer::apply_edits(buf, &d.edits);
+    Prepared {
+        includes: scan.includes,
+        boundaries: d.boundaries,
+        functions: d.functions,
+    }
+}
+
 /// Neutralize `buf` in place and extract its symbols.
 pub fn extract(
     buf: &mut [u8],
@@ -214,57 +250,23 @@ pub fn extract_with(
     want_bloom: bool,
     keep_tree: bool,
 ) -> Extracted {
-    let chunk_size = if buf.len() > CHUNK_THRESHOLD {
-        CHUNK_SIZE
-    } else {
-        0
-    };
     let mut ids: hashbrown::HashSet<u64, BuildIdHasher> =
         hashbrown::HashSet::with_hasher(BuildIdHasher);
-    let scan = lexer::scan(
+    let li = LineIndex::new(buf);
+    let mut out = FileSymbols::default();
+    let scan = prepare(
         buf,
-        &ScanOptions {
-            keywords: &opts.keywords,
-            chunk_size,
-        },
-        |_, h, _, _| {
+        lang,
+        opts,
+        |h| {
             if want_bloom {
                 ids.insert(h);
             }
         },
+        |raw, macros| add_macros(&mut out, raw, &li, macros),
     );
     let bloom = Bloom::from_hashes(ids.iter());
     drop(ids);
-    let li = LineIndex::new(buf);
-    let mut out = FileSymbols::default();
-
-    for m in &scan.macros {
-        let name = out.strings.intern(&buf[m.name.clone()]);
-        let ty =
-            m.ty.clone()
-                .map(|r| out.strings.intern(&buf[r]))
-                .unwrap_or(0);
-        let (line, col) = li.position(buf, m.name.start);
-        let line_end = li.line_end(buf, line as usize);
-        out.syms.push(RawSym {
-            name,
-            kind: if m.function_like {
-                SymKind::MacroFn
-            } else {
-                SymKind::Macro
-            },
-            def: true,
-            line,
-            col,
-            container: 0,
-            ty,
-            start: m.name.start as u32,
-            full_start: li.line_start(line as usize) as u32,
-            full_end: line_end as u32,
-        });
-    }
-
-    lexer::apply_edits(buf, &scan.edits);
 
     let mut incomplete = false;
     let mut kept = None;
@@ -297,6 +299,9 @@ pub fn extract_with(
             None => incomplete = true,
         }
     }
+    if !incomplete {
+        add_lost_functions(&mut out, buf, &li, &scan.functions);
+    }
     Extracted {
         symbols: out,
         bloom,
@@ -304,6 +309,73 @@ pub fn extract_with(
         tree: kept,
         boundaries: scan.boundaries,
         includes: scan.includes,
+    }
+}
+
+fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[MacroDef]) {
+    for m in macros {
+        let name = out.strings.intern(&raw[m.name.clone()]);
+        let ty =
+            m.ty.clone()
+                .map(|r| out.strings.intern(&raw[r]))
+                .unwrap_or(0);
+        let (line, col) = li.position(raw, m.name.start);
+        out.syms.push(RawSym {
+            name,
+            kind: if m.function_like {
+                SymKind::MacroFn
+            } else {
+                SymKind::Macro
+            },
+            def: true,
+            line,
+            col,
+            container: 0,
+            ty,
+            start: m.name.start as u32,
+            full_start: li.line_start(line as usize) as u32,
+            full_end: li.line_end(raw, line as usize) as u32,
+        });
+    }
+}
+
+/// Functions whose body the parser could not make sense of: the header found
+/// by the lexical pass is enough for a symbol.
+fn add_lost_functions(out: &mut FileSymbols, buf: &[u8], li: &LineIndex, heads: &[FnHead]) {
+    if heads.is_empty() {
+        return;
+    }
+    let known: hashbrown::HashSet<u32, BuildIdHasher> = out
+        .syms
+        .iter()
+        .filter(|s| s.def && matches!(s.kind, SymKind::Function | SymKind::MacroDecl))
+        .map(|s| s.start)
+        .collect();
+    for h in heads {
+        let start = h.name.start as u32;
+        if known.contains(&start) {
+            continue;
+        }
+        // The parser may have taken the header for a prototype.
+        out.syms
+            .retain(|s| s.start != start || s.kind == SymKind::Call);
+        let name = match &h.text {
+            Some(t) => out.strings.intern(t),
+            None => out.strings.intern(&buf[h.name.clone()]),
+        };
+        let (line, col) = li.position(buf, h.name.start);
+        out.syms.push(RawSym {
+            name,
+            kind: SymKind::Function,
+            def: true,
+            line,
+            col,
+            container: 0,
+            ty: 0,
+            start,
+            full_start: h.start as u32,
+            full_end: h.end as u32,
+        });
     }
 }
 
@@ -336,15 +408,11 @@ pub fn declarator_name(mut n: Node) -> Option<(Node, bool, Option<Node>)> {
             "identifier" | "field_identifier" | "type_identifier" | "primitive_type" => {
                 return Some((n, is_fn, scope));
             }
+            // The declarator next to the name decides: `void (*fp)(int)` is a
+            // pointer, `int *f(void)` and `int (f)(void)` are functions.
             "function_declarator" => {
-                let inner = n.child_by_field_name("declarator")?;
-                if inner.kind() == "parenthesized_declarator" {
-                    // `void (*fp)(int)`: a pointer, not a function.
-                    is_fn = false;
-                } else if !is_fn {
-                    is_fn = true;
-                }
-                n = inner;
+                is_fn = true;
+                n = n.child_by_field_name("declarator")?;
             }
             "qualified_identifier" => {
                 scope = n.child_by_field_name("scope");
@@ -357,6 +425,7 @@ pub fn declarator_name(mut n: Node) -> Option<(Node, bool, Option<Node>)> {
             | "attributed_declarator"
             | "reference_declarator"
             | "parenthesized_declarator" => {
+                is_fn &= n.kind() == "parenthesized_declarator";
                 n = match n.child_by_field_name("declarator") {
                     Some(d) => d,
                     None => named_children(n).find(|c| {

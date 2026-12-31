@@ -2,6 +2,59 @@
 
 Development log: decisions, measurements and review notes. Newest version first.
 
+## v1.0.0 (in progress, branch `feature/v1.0.0`)
+
+### Where to continue
+| Task | Status |
+|---|---|
+| 1. Bare macros lose the next declaration | ✅ done |
+| 2. Bug hunt | ⏳ next |
+| 3. Features (trailing doc comments, member chains, `preferPaths`) | – |
+| 4. Optimization (v0.2.0 vs v1.0.0) | – |
+| 5. Hardening | – |
+| 6. Final review, release docs, PR | – |
+
+### Task 1: macros that break the parse
+Root cause: tree-sitter sees the text before preprocessing. `FSP_HEADER` alone on a line is read as
+the start of a declaration, so the `typedef enum { ... }` after it becomes an error node: its
+constants vanish and a junk symbol `typedef` appears. The same mechanism lost much more:
+`__IOM uint32_t CTRL;` indexed a field `uint32_t`, attribute macros between `struct` and the tag or
+after a declarator, `#if` in the middle of a statement, macros used as statements without `;`.
+
+Fix: a new pass, `server/src/dialect.rs`, between the lexer and the parser. It groups tokens into
+statements and uses the grammar of C, not a list of names, to decide which identifiers can only be
+macros (C never has two plain identifiers in front of a declared name, nor a plain identifier in
+front of `typedef`). Those are blanked in place, so no position moves. A statement that is valid C is
+left alone (GNU style return types, K&R, `TEST(...) {}`, multi-line declarations).
+
+The pass also: keeps one branch of a conditional that splits a construct and remembers the function
+names of the dropped branches; removes `extern "C" { }` wrappers; records function headers so that a
+function whose body cannot be parsed is not lost; computes the split points of huge files.
+
+Tests: `tests/dialect.rs` (27, of which 14 of the first 19 failed on v0.2.0), `tests/macros.rs`
+(end to end, both red on v0.2.0), unit tests in `dialect.rs` (valid C unchanged, hostile input).
+
+Measured with `scripts/accuracy.py` (an independent scanner, default settings) on a clone of
+github.com/renesas/fsp kept outside this repository; "missing" = found by the scan, not by the index:
+
+| | `ra/fsp/inc` v0.2.0 | v1.0.0 | `ra/fsp/src` v0.2.0 | v1.0.0 |
+|---|---|---|---|---|
+| enum constants | 256 | 0 | 0 | 0 |
+| typedefs | 231 | 0 | 16 | 0 |
+| struct/union/enum tags | 13 | 1 (a) | 3 | 3 (a) |
+| fields | 136 | 29 (a) | 173,718 | 140 (a) |
+| function definitions | 0 | 0 | 54 | 0 |
+| prototypes | 0 | 0 | 22 | 6 (a) |
+| macros | 0 | 0 | 0 | 0 |
+
+(a) Checked by hand: errors of the scan, not of the index (`uint32_t : 5;` read as a field,
+`BLE_PACKED_OPTION` read as a tag).
+
+`jpeg_api_t` and `sce_key_injection_api_t` are found with default settings and with
+`extraKeywords: ["FSP_HEADER", "FSP_FOOTER"]`; both settings now give identical numbers.
+Also compared, symbol by symbol, with v0.2.0 on zlib, coreutils, lwIP, FreeRTOS, CMSIS 5, CppUTest,
+GoogleTest and Lua (all outside this repository).
+
 ## v0.2.0
 
 ### Scope (Definition of Done)

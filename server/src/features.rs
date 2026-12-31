@@ -9,7 +9,7 @@ use crate::docs::Analysis;
 use crate::extract::FileSymbols;
 use crate::hash::hash_bytes;
 use crate::index::Index;
-use crate::lexer::{self, KeywordSet, ScanOptions};
+use crate::lexer::{self, KeywordSet};
 use crate::resolve::loc;
 use crate::symbols::SymKind;
 use crate::text::{lossy, utf16_len, LineIndex};
@@ -300,18 +300,11 @@ pub fn occurrences(
 ) -> Vec<(u32, u32)> {
     let h = hash_bytes(name);
     let mut hits = Vec::new();
-    lexer::scan(
-        text,
-        &ScanOptions {
-            keywords,
-            chunk_size: 0,
-        },
-        |id, ih, start, _| {
-            if ih == h && id == name && range.as_ref().is_none_or(|r| r.contains(&start)) {
-                hits.push(start);
-            }
-        },
-    );
+    lexer::scan(text, keywords, |id, ih, start, _| {
+        if ih == h && id == name && range.as_ref().is_none_or(|r| r.contains(&start)) {
+            hits.push(start);
+        }
+    });
     if hits.is_empty() {
         return Vec::new();
     }
@@ -561,14 +554,7 @@ pub fn is_keyword(name: &[u8]) -> bool {
 /// byte `at` of `text`.
 pub fn is_code_identifier(text: &[u8], at: usize, keywords: &KeywordSet) -> bool {
     let mut found = false;
-    lexer::scan(
-        text,
-        &ScanOptions {
-            keywords,
-            chunk_size: 0,
-        },
-        |_, _, start, _| found |= start == at,
-    );
+    lexer::scan(text, keywords, |_, _, start, _| found |= start == at);
     found
 }
 
@@ -604,18 +590,11 @@ fn top_level_hits(
 ) -> Vec<(u32, u32, u8)> {
     let h = hash_bytes(name);
     let mut hits = Vec::new();
-    lexer::scan(
-        text,
-        &ScanOptions {
-            keywords,
-            chunk_size: 0,
-        },
-        |id, ih, start, depth| {
-            if depth == 0 && ih == h && id == name {
-                hits.push(start);
-            }
-        },
-    );
+    lexer::scan(text, keywords, |id, ih, start, depth| {
+        if depth == 0 && ih == h && id == name {
+            hits.push(start);
+        }
+    });
     if hits.is_empty() {
         return Vec::new();
     }

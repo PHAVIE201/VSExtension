@@ -688,7 +688,9 @@ impl Server {
                     },
                 );
             }
-            resolve::Outcome::Cands { cands, word, .. } if !cands.is_empty() => {
+            resolve::Outcome::Cands {
+                cands, word, name, ..
+            } if !cands.is_empty() => {
                 let more = cands.len() - 1;
                 let c = &cands[0];
                 let t = hover::Target {
@@ -696,7 +698,7 @@ impl Server {
                     def: c.def,
                     line: c.line,
                     col: c.col,
-                    name: an.buf[word.clone()].to_vec(),
+                    name: name.clone(),
                     container: c.container.to_vec(),
                 };
                 let src = match c.file {
@@ -882,8 +884,10 @@ impl Server {
             .analysis(uri, &mut self.parsers, &self.shared.opts)?;
         let doc = self.docs.get(uri)?;
         let offset = doc.offset(pos);
-        let word = crate::text::word_at(&an.buf, offset)?;
-        let name = an.buf[word.clone()].to_vec();
+        // As written, not neutralized: macros can be searched as well.
+        let raw = doc.text.as_bytes();
+        let word = crate::text::word_at(raw, offset)?;
+        let name = raw[word.clone()].to_vec();
         // Local variable: only its scope in this document.
         let mut local_range = None;
         if let Some((tref, base)) =
@@ -894,12 +898,17 @@ impl Server {
                 .root_node()
                 .descendant_for_byte_range(word.start - base, word.end - base)
             {
-                if n.kind() == "identifier"
-                    && n.byte_range() == (word.start - base..word.end - base)
-                {
-                    if let Some(l) = resolve::find_local(n, &an.buf[base..], &name) {
-                        local_range = Some(base + l.scope.start_byte()..base + l.scope.end_byte());
-                    }
+                let chunk = &an.buf[base..];
+                let exact = n.byte_range() == (word.start - base..word.end - base);
+                let local = if an.buf[word.clone()] != name[..] {
+                    resolve::find_local_at(n, word.start - base, chunk, &name)
+                } else if n.kind() == "identifier" && exact {
+                    resolve::find_local(n, chunk, &name)
+                } else {
+                    None
+                };
+                if let Some(l) = local {
+                    local_range = Some(base + l.scope.start_byte()..base + l.scope.end_byte());
                 }
             }
         }

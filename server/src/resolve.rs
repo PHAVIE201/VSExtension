@@ -156,7 +156,8 @@ impl<'a> Resolver<'a> {
         let include_suffixes = an
             .includes
             .iter()
-            .map(|r| include_suffix(&String::from_utf8_lossy(&an.buf[r.clone()])))
+            .filter_map(|r| doc.text.as_bytes().get(r.clone()))
+            .map(|r| include_suffix(&String::from_utf8_lossy(r)))
             .filter(|s| !s.is_empty())
             .collect();
         Resolver {
@@ -302,9 +303,13 @@ fn declared<'t>(decl: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
 
 /// Find the local declaration (variable, parameter) that `ident` refers to.
 pub fn find_local<'t>(ident: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
-    let pos = ident.start_byte();
-    let mut cur = ident;
-    while let Some(p) = cur.parent() {
+    find_local_at(ident.parent()?, ident.start_byte(), src, name)
+}
+
+/// Same for the byte offset `pos` inside `node`.
+pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
+    let mut cur = Some(node);
+    while let Some(p) = cur {
         match p.kind() {
             "compound_statement" => {
                 let mut best = None;
@@ -362,7 +367,7 @@ pub fn find_local<'t>(ident: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<
             "translation_unit" => return None,
             _ => {}
         }
-        cur = p;
+        cur = p.parent();
     }
     None
 }
@@ -476,20 +481,23 @@ pub fn analyze<'a>(
     let r = Resolver::new(ix, doc, an);
     let offset = doc.offset(pos);
     let src = &an.buf[..];
+    // The text as written: in `src` macros the parser cannot digest are
+    // blanked, but they can be looked up like anything else.
+    let raw = doc.text.as_bytes();
 
     // 1. #include
     let line = an.li.line_of(offset);
     if let Some(inc) = an.includes.iter().find(|i| an.li.line_of(i.start) == line) {
-        let res = include_targets(ix, doc, &String::from_utf8_lossy(&src[inc.clone()]));
+        let res = include_targets(ix, doc, &String::from_utf8_lossy(&raw[inc.clone()]));
         if !res.is_empty() {
             return Outcome::Include(res);
         }
     }
 
-    let Some(word) = word_at(src, offset) else {
+    let Some(word) = word_at(raw, offset) else {
         return Outcome::Nothing;
     };
-    let name = &src[word.clone()];
+    let name = &raw[word.clone()];
 
     let mut ctx = Ctx::Plain;
     let mut containers: Option<Vec<Vec<u8>>> = None;
@@ -501,7 +509,16 @@ pub fn analyze<'a>(
         let node = tree
             .root_node()
             .descendant_for_byte_range(word.start - base, word.end - base);
-        if let Some(node) = node.filter(|n| n.byte_range() == (word.start - base..word.end - base))
+        if src[word.clone()] != *name {
+            // Neutralized token: no syntax, but the scope is known.
+            if let Some(l) = node.and_then(|n| find_local_at(n, word.start - base, chunk, name)) {
+                return Outcome::Local {
+                    name: base + l.name.start_byte(),
+                    decl: base + l.decl.start_byte()..base + l.decl.end_byte(),
+                };
+            }
+        } else if let Some(node) =
+            node.filter(|n| n.byte_range() == (word.start - base..word.end - base))
         {
             match node.kind() {
                 "identifier" => {
@@ -552,7 +569,7 @@ pub fn analyze<'a>(
         }
     }
     if ctx == Ctx::Plain {
-        ctx = textual_context(src, word.start);
+        ctx = textual_context(raw, word.start);
     }
 
     let mut cands = r.lookup(name);

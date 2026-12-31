@@ -9,10 +9,7 @@ use std::sync::Arc;
 use lsp_types::{Position, TextDocumentContentChangeEvent};
 use tree_sitter::Tree;
 
-use crate::extract::{
-    self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_SIZE, CHUNK_THRESHOLD,
-};
-use crate::lexer::{self, ScanOptions};
+use crate::extract::{self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_THRESHOLD};
 use crate::text::LineIndex;
 
 /// Documents up to this size get live symbols extracted from their text.
@@ -69,23 +66,15 @@ impl Analysis {
                 buf,
             };
         }
-        let scan = lexer::scan(
-            &buf,
-            &ScanOptions {
-                keywords: &opts.keywords,
-                chunk_size: CHUNK_SIZE,
-            },
-            |_, _, _, _| {},
-        );
-        lexer::apply_edits(&mut buf, &scan.edits);
+        let p = extract::prepare(&mut buf, lang, opts, |_| {}, |_, _| {});
         let li = LineIndex::new(&buf);
         Analysis {
             version,
             li,
             tree: None,
-            boundaries: scan.boundaries,
+            boundaries: p.boundaries,
             symbols: None,
-            includes: scan.includes,
+            includes: p.includes,
             buf,
         }
     }

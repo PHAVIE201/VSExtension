@@ -8,6 +8,7 @@ pub mod log;
 pub mod cache;
 pub mod calls;
 pub mod config;
+pub mod dialect;
 pub mod docs;
 pub mod extract;
 pub mod features;
