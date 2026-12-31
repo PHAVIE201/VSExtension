@@ -5,6 +5,7 @@
 //! only the rendered snippets of the last `CACHE_SIZE` hovers are cached.
 
 use std::io::{self, Read};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::symbols::SymKind;
@@ -118,6 +119,22 @@ pub fn window_from_reader(mut r: impl Read, line: u32) -> io::Result<Window> {
         w.first = cur_line;
     }
     Ok(w)
+}
+
+/// Window of a file on disk, streamed (a header may have tens of MB).
+pub fn window_from_file(path: &Path, max: u64, line: u32) -> io::Result<Window> {
+    let (mut f, _) = crate::scan::open_file(path, max)?;
+    let mut mark = Vec::with_capacity(3);
+    f.by_ref().take(3).read_to_end(&mut mark)?;
+    match &mark[..] {
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => {
+            drop(f);
+            let text = crate::scan::read_text(path, max)?;
+            Ok(window_from_bytes(&text, line))
+        }
+        [0xEF, 0xBB, 0xBF] => window_from_reader(f, line),
+        _ => window_from_reader(mark.chain(f), line),
+    }
 }
 
 pub fn window_from_bytes(text: &[u8], line: u32) -> Window {

@@ -1312,6 +1312,9 @@ impl<'a> Pass<'a> {
         {
             return None;
         }
+        if !in_code {
+            self.unwrap_names();
+        }
         self.unwrap_macros();
         let mut has_type = false;
         let mut from = 0;
@@ -1349,6 +1352,47 @@ impl<'a> Pass<'a> {
                 }
             }
             return r.filter(|_| matches!(end, End::Open));
+        }
+    }
+
+    /// `API type_t (name)(int a);` and `type_t *(name)(other_t *a);` (the
+    /// parentheses keep a macro of that name from being expanded) can be read
+    /// in other ways without knowing the types: drop the parentheses.
+    fn unwrap_names(&mut self) {
+        for j in 1..self.stmt.len().saturating_sub(1) {
+            let (prev, g, args) = (self.stmt[j - 1], self.stmt[j], self.stmt[j + 1]);
+            if g.k != K::Group || g.g.toks != 1 || !g.g.idents_only || args.k != K::Group {
+                continue;
+            }
+            let typed = match prev.k {
+                K::Punct(b'*') => j > 1,
+                // `int PUBLIC(name)(int a);`: see `unwrap_macros`.
+                K::Id(Cls::Plain) => {
+                    macro_score(self.text(&prev)) < 2
+                        || prev.e < g.s
+                            && self.stmt[..j - 1]
+                                .iter()
+                                .all(|t| t.k == K::Id(Cls::Plain) && macro_score(self.text(t)) >= 2)
+                }
+                _ => false,
+            };
+            if !typed || args.g.first_star && args.g.toks != 1 {
+                continue;
+            }
+            if !(args.g.param_list() || args.g.ident_list()) {
+                continue;
+            }
+            let s = skip_ws(self.t, g.s + 1);
+            let e = ident_end(self.t, s);
+            self.blank(g.s..s);
+            self.blank(e..g.e);
+            self.stmt[j] = Tok {
+                k: K::Id(Cls::Plain),
+                s,
+                e,
+                first: false,
+                g: Group::default(),
+            };
         }
     }
 

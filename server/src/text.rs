@@ -211,6 +211,25 @@ pub fn word_at(text: &[u8], offset: usize) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
+/// Drop a UTF-8 byte order mark; convert UTF-16 text (recognized by its
+/// mark) to UTF-8.
+pub fn decode_bom(mut buf: Vec<u8>) -> Vec<u8> {
+    let unit: fn([u8; 2]) -> u16 = match &buf[..] {
+        [0xEF, 0xBB, 0xBF, ..] => {
+            buf.drain(..3);
+            return buf;
+        }
+        [0xFF, 0xFE, ..] => u16::from_le_bytes,
+        [0xFE, 0xFF, ..] => u16::from_be_bytes,
+        _ => return buf,
+    };
+    let units = buf[2..].as_chunks::<2>().0.iter().map(|c| unit(*c));
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect::<String>()
+        .into_bytes()
+}
+
 /// Lossy display string for bytes.
 pub fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()

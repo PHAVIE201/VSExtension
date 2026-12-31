@@ -17,7 +17,7 @@ use lsp_types::{Location, Position, Range, Uri};
 use tree_sitter::Node;
 
 use crate::config::DEFINITION_MAX_RESULTS;
-use crate::docs::{Analysis, Doc};
+use crate::docs::{Analysis, Doc, LiveDoc};
 use crate::extract::{declarator_name, ExtractOptions, FileSymbols, Parsers};
 use crate::index::{FileRec, Index};
 use crate::symbols::SymKind;
@@ -52,10 +52,12 @@ pub enum Ctx {
 }
 
 impl Ctx {
-    fn accepts(self, k: SymKind) -> bool {
+    fn accepts(self, c: &Cand) -> bool {
         use SymKind::*;
+        let k = c.kind;
         match self {
-            Ctx::Field => matches!(k, Field),
+            // `object.method()` in C++.
+            Ctx::Field => k == Field || k == Function && !c.container.is_empty(),
             Ctx::Tag => k.is_tag(),
             Ctx::Type => matches!(
                 k,
@@ -81,7 +83,10 @@ impl Ctx {
 /// A candidate result.
 #[derive(Debug, Clone)]
 pub struct Cand<'a> {
+    /// `None`: the document the request comes from.
     pub file: Option<&'a FileRec>,
+    /// The position refers to the live text of this open document.
+    pub live: Option<&'a LiveDoc>,
     pub line: u32,
     pub col: u32,
     pub len: u32,
@@ -98,6 +103,8 @@ pub struct Resolver<'a> {
     pub doc: &'a Doc,
     pub an: &'a Analysis,
     pub live: Option<&'a FileSymbols>,
+    /// Other open documents that differ from what the index knows.
+    others: &'a [LiveDoc],
     dir_id: Option<u32>,
     include_suffixes: Vec<String>,
 }
@@ -147,7 +154,12 @@ fn key_ends_with(key: &str, suffix: &str) -> bool {
 }
 
 impl<'a> Resolver<'a> {
-    pub fn new(ix: &'a Index, doc: &'a Doc, an: &'a Analysis) -> Resolver<'a> {
+    pub fn new(
+        ix: &'a Index,
+        doc: &'a Doc,
+        an: &'a Analysis,
+        others: &'a [LiveDoc],
+    ) -> Resolver<'a> {
         let dir_id = doc
             .path
             .as_deref()
@@ -165,6 +177,7 @@ impl<'a> Resolver<'a> {
             doc,
             an,
             live: an.symbols.as_ref(),
+            others,
             dir_id,
             include_suffixes,
         }
@@ -203,11 +216,12 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             let Some(f) = ix.file_of(idx) else { continue };
-            if skip_key == Some(f.key.as_str()) {
+            if skip_key == Some(f.key.as_str()) || self.others.iter().any(|d| d.is(f)) {
                 continue;
             }
             out.push(Cand {
                 file: Some(f),
+                live: None,
                 line: s.line(),
                 col: s.col(),
                 len,
@@ -219,27 +233,36 @@ impl<'a> Resolver<'a> {
                 deprio: f.deprioritized,
             });
         }
-        if let Some(live) = self.live {
-            if let Some(id) = live.strings.get(name) {
-                for s in live
-                    .syms
-                    .iter()
-                    .filter(|s| s.name == id && s.kind != SymKind::Call)
-                {
+        let mut add = |fs: &'a FileSymbols, file: Option<&'a FileRec>, live| {
+            let Some(id) = fs.strings.get(name) else {
+                return;
+            };
+            for s in fs.syms.iter() {
+                if s.name == id && s.kind != SymKind::Call {
                     out.push(Cand {
-                        file: None,
+                        file,
+                        live,
                         line: s.line,
                         col: s.col,
                         len,
                         kind: s.kind,
                         def: s.def,
-                        container: live.strings.resolve(s.container),
-                        ty: live.strings.resolve(s.ty),
-                        tier: 0,
-                        deprio: false,
+                        container: fs.strings.resolve(s.container),
+                        ty: fs.strings.resolve(s.ty),
+                        tier: file.map_or(0, |f| self.tier(f)),
+                        deprio: file.is_some_and(|f| f.deprioritized),
                     });
                 }
             }
+        };
+        for d in self.others {
+            let file = ix.file_id(&d.key).and_then(|id| ix.file(id));
+            if let (Some(fs), Some(_)) = (&d.analysis.symbols, file) {
+                add(fs, file, Some(d));
+            }
+        }
+        if let Some(live) = self.live {
+            add(live, None, None);
         }
         out
     }
@@ -265,9 +288,10 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn location(&self, c: &Cand) -> Option<Location> {
-        match c.file {
-            Some(f) => loc(&path_to_uri(Path::new(&f.path)), c.line, c.col, c.len),
-            None => loc(&self.doc.uri, c.line, c.col, c.len),
+        match (c.live, c.file) {
+            (Some(d), _) => loc(&d.uri, c.line, c.col, c.len),
+            (None, Some(f)) => loc(&path_to_uri(Path::new(&f.path)), c.line, c.col, c.len),
+            (None, None) => loc(&self.doc.uri, c.line, c.col, c.len),
         }
     }
 }
@@ -277,6 +301,99 @@ pub struct Local<'t> {
     pub name: Node<'t>,
     pub decl: Node<'t>,
     pub scope: Node<'t>,
+    /// `extern int x;` or a prototype: names something of the whole program,
+    /// whose definition is elsewhere.
+    pub external: bool,
+}
+
+impl Local<'_> {
+    /// `base`: offset of the parsed text in the document.
+    fn outcome<'a>(&self, base: usize) -> Outcome<'a> {
+        Outcome::Local {
+            name: base + self.name.start_byte(),
+            decl: base + self.decl.start_byte()..base + self.decl.end_byte(),
+        }
+    }
+}
+
+/// If `at` is inside a `#define NAME(a, b) ...` and `name` is one of its
+/// parameters: the offset of that parameter and the extent of the directive.
+pub fn macro_param(raw: &[u8], at: usize, name: &[u8]) -> Option<(usize, std::ops::Range<usize>)> {
+    let is_eol = |b: &u8| matches!(b, b'\n' | b'\r');
+    // End of the line content that starts at or contains `i`.
+    let line_end = |i: usize| {
+        raw[i..]
+            .iter()
+            .position(is_eol)
+            .map_or(raw.len(), |p| i + p)
+    };
+    let continued = |end: usize| raw[..end].trim_ascii_end().ends_with(b"\\") && end < raw.len();
+    let prev_end = |start: usize| match &raw[..start] {
+        [.., b'\r', b'\n'] => start - 2,
+        [] => 0,
+        _ => start - 1,
+    };
+    let line_start = |i: usize| raw[..i].iter().rposition(is_eol).map_or(0, |p| p + 1);
+    let mut start = line_start(at);
+    for _ in 0..10_000 {
+        if start == 0 {
+            break;
+        }
+        let end = prev_end(start);
+        let first = line_start(end);
+        if !raw[first..end].trim_ascii_end().ends_with(b"\\") {
+            break;
+        }
+        start = first;
+    }
+    let skip = |mut i: usize, f: fn(&u8) -> bool| {
+        while i < raw.len() && f(&raw[i]) {
+            i += 1;
+        }
+        i
+    };
+    let blank: fn(&u8) -> bool = |b| matches!(b, b' ' | b'\t');
+    let ident: fn(&u8) -> bool = |b| crate::text::is_ident_char(*b);
+    let i = skip(start, blank);
+    if raw.get(i) != Some(&b'#') {
+        return None;
+    }
+    let i = skip(i + 1, blank);
+    let j = skip(i, ident);
+    if &raw[i..j] != b"define" {
+        return None;
+    }
+    let i = skip(skip(j, blank), ident);
+    if raw.get(i) != Some(&b'(') || at <= i {
+        return None;
+    }
+    let close = i + raw[i..].iter().position(|&b| b == b')')?;
+    let mut p = i + 1;
+    let mut found = None;
+    while p < close {
+        let e = skip(p, ident).min(close);
+        if e > p {
+            if &raw[p..e] == name {
+                found = Some(p);
+                break;
+            }
+            p = e;
+        } else {
+            p += 1;
+        }
+    }
+    let param = found?;
+    let mut end = line_end(start);
+    while continued(end) {
+        end = line_end(
+            end + if raw[end..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            },
+        );
+    }
+    (at < end).then_some((param, start..end))
 }
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
@@ -288,17 +405,28 @@ fn text<'s>(src: &'s [u8], n: Node) -> &'s [u8] {
     &src[r.start.min(src.len())..r.end.min(src.len())]
 }
 
-/// Declarators declared by a declaration-like node.
+/// The declarator of `name` in a declaration-like node.
 fn declared<'t>(decl: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
     let mut c = decl.walk();
-    for d in decl.children_by_field_name("declarator", &mut c) {
-        if let Some((n, _, _)) = declarator_name(d) {
-            if text(src, n) == name {
-                return Some(n);
-            }
-        }
-    }
-    None
+    let found = decl
+        .children_by_field_name("declarator", &mut c)
+        .filter_map(declarator_name)
+        .map(|d| d.0)
+        .find(|n| text(src, *n) == name);
+    found
+}
+
+fn is_external(decl: Node, name: Node) -> bool {
+    let mut c = decl.walk();
+    let is_fn = decl
+        .children_by_field_name("declarator", &mut c)
+        .filter_map(declarator_name)
+        .any(|(n, is_fn, _)| is_fn && n == name);
+    is_fn
+        || named_children(decl).any(|n| {
+            n.kind() == "storage_class_specifier"
+                && n.child(0).is_some_and(|k| k.kind() == "extern")
+        })
 }
 
 /// Find the local declaration (variable, parameter) that `ident` refers to.
@@ -310,74 +438,91 @@ pub fn find_local<'t>(ident: Node<'t>, src: &[u8], name: &[u8]) -> Option<Local<
 pub fn find_local_at<'t>(node: Node<'t>, pos: usize, src: &[u8], name: &[u8]) -> Option<Local<'t>> {
     let mut cur = Some(node);
     while let Some(p) = cur {
+        let mut best = None;
         match p.kind() {
-            "compound_statement" => {
-                let mut best = None;
-                scan_block(p, src, name, pos, &mut best, 0);
-                if let Some((n, d)) = best {
-                    return Some(Local {
-                        name: n,
-                        decl: d,
-                        scope: p,
-                    });
+            "compound_statement" => scan_block(p, src, name, pos, &mut best, 0),
+            "for_statement" => {
+                if let Some(init) = p.child_by_field_name("initializer") {
+                    scan_decl(init, src, name, pos, &mut best);
                 }
             }
-            "for_statement" | "for_range_loop" => {
-                if let Some(init) = p.child_by_field_name("initializer") {
-                    if init.kind() == "declaration" && init.start_byte() < pos {
-                        if let Some(n) = declared(init, src, name) {
-                            return Some(Local {
-                                name: n,
-                                decl: init,
-                                scope: p,
-                            });
+            // `for (auto &x : list)`, `catch (const Error &e)`.
+            "for_range_loop" => scan_decl(p, src, name, pos, &mut best),
+            "catch_clause" => {
+                if let Some(l) = p.child_by_field_name("parameters") {
+                    scan_params(l, src, name, &mut best);
+                }
+            }
+            // `if (int x = f())`, `if (auto x = f(); x > 0)`.
+            "if_statement" | "while_statement" | "switch_statement" => {
+                if let Some(c) = p.child_by_field_name("condition") {
+                    for d in named_children(c) {
+                        scan_decl(d, src, name, pos, &mut best);
+                        for e in named_children(d).filter(|_| d.kind() == "init_statement") {
+                            scan_decl(e, src, name, pos, &mut best);
                         }
                     }
                 }
             }
-            "function_definition" => {
+            "function_definition" | "lambda_expression" => {
                 let mut d = p.child_by_field_name("declarator");
                 while let Some(x) = d {
-                    if x.kind() == "function_declarator" {
-                        break;
+                    if let Some(l) = x.child_by_field_name("parameters") {
+                        scan_params(l, src, name, &mut best);
                     }
                     d = x.child_by_field_name("declarator");
                 }
-                if let Some(params) = d.and_then(|f| f.child_by_field_name("parameters")) {
-                    for prm in named_children(params) {
-                        if prm.kind() == "parameter_declaration" {
-                            if let Some(n) = prm
-                                .child_by_field_name("declarator")
-                                .and_then(declarator_name)
-                                .map(|x| x.0)
-                            {
-                                if text(src, n) == name {
-                                    return Some(Local {
-                                        name: n,
-                                        decl: prm,
-                                        scope: p,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                // K&R style: `int f(a) int a; { ... }`.
+                for c in named_children(p).filter(|c| c.kind() == "declaration") {
+                    scan_decl(c, src, name, usize::MAX, &mut best);
                 }
-                return None;
+                if best.is_none() && p.kind() == "function_definition" {
+                    return None;
+                }
             }
             "translation_unit" => return None,
             _ => {}
+        }
+        if let Some((name, decl)) = best {
+            return Some(Local {
+                name,
+                decl,
+                scope: p,
+                external: is_external(decl, name),
+            });
         }
         cur = p.parent();
     }
     None
 }
 
+type Found<'t> = Option<(Node<'t>, Node<'t>)>;
+
+/// `decl` itself if it declares `name` before `pos`.
+fn scan_decl<'t>(decl: Node<'t>, src: &[u8], name: &[u8], pos: usize, best: &mut Found<'t>) {
+    if decl.start_byte() < pos {
+        if let Some(n) = declared(decl, src, name) {
+            *best = Some((n, decl));
+        }
+    }
+}
+
+fn scan_params<'t>(list: Node<'t>, src: &[u8], name: &[u8], best: &mut Found<'t>) {
+    if list.kind() != "parameter_list" {
+        return;
+    }
+    for p in named_children(list) {
+        scan_decl(p, src, name, usize::MAX, best);
+    }
+}
+
+/// The last declaration of `name` before `pos` directly in `block`.
 fn scan_block<'t>(
     block: Node<'t>,
     src: &[u8],
     name: &[u8],
     pos: usize,
-    best: &mut Option<(Node<'t>, Node<'t>)>,
+    best: &mut Found<'t>,
     depth: usize,
 ) {
     if depth > 16 {
@@ -388,12 +533,10 @@ fn scan_block<'t>(
             break;
         }
         match c.kind() {
-            "declaration" => {
-                if let Some(n) = declared(c, src, name) {
-                    *best = Some((n, c));
-                }
-            }
-            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
+            "declaration" => scan_decl(c, src, name, pos, best),
+            // Labels do not open a scope.
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+            | "preproc_elifdef" | "case_statement" | "labeled_statement" => {
                 scan_block(c, src, name, pos, best, depth + 1)
             }
             _ => {}
@@ -404,7 +547,13 @@ fn scan_block<'t>(
 /// Type name of a declaration-like node (`struct tag` -> tag, `T` -> T).
 fn decl_type<'s>(decl: Node, src: &'s [u8]) -> Option<&'s [u8]> {
     let t = decl.child_by_field_name("type")?;
-    type_node_name(t, src)
+    type_node_name(t, src).or_else(|| {
+        // `struct { ... } table[4];`: the extractor names the type after
+        // the first declarator.
+        t.child_by_field_name("body")?;
+        let (n, _, _) = declarator_name(decl.child_by_field_name("declarator")?)?;
+        Some(text(src, n))
+    })
 }
 
 fn type_node_name<'s>(t: Node, src: &'s [u8]) -> Option<&'s [u8]> {
@@ -444,22 +593,27 @@ pub enum Outcome<'a> {
     },
 }
 
+/// What a request is about: the position in an open document.
+pub struct Query<'a> {
+    pub ix: &'a Index,
+    pub doc: &'a Doc,
+    pub an: &'a Analysis,
+    /// Other open documents that differ from what the index knows.
+    pub others: &'a [LiveDoc],
+    pub pos: Position,
+    pub mode: Mode,
+}
+
 /// Main entry for definition/declaration requests.
-pub fn goto(
-    ix: &Index,
-    doc: &Doc,
-    an: &Analysis,
-    pos: Position,
-    mode: Mode,
-    parsers: &mut Parsers,
-    opts: &ExtractOptions,
-) -> Vec<Location> {
-    match analyze(ix, doc, an, pos, mode, parsers, opts) {
+pub fn goto(q: &Query, parsers: &mut Parsers, opts: &ExtractOptions) -> Vec<Location> {
+    let (doc, an) = (q.doc, q.an);
+    match analyze(q, parsers, opts) {
         Outcome::Nothing => Vec::new(),
         Outcome::Include(v) => v,
         Outcome::Local { name, decl: _ } => {
-            let (ln, col) = an.li.position(&an.buf, name);
-            let w = word_at(&an.buf, name).map_or(0, |w| utf16_len(&an.buf[w]) as u32);
+            let raw = doc.text.as_bytes();
+            let (ln, col) = an.li.position(raw, name);
+            let w = word_at(raw, name).map_or(0, |w| utf16_len(&raw[w]) as u32);
             loc(&doc.uri, ln, col, w).into_iter().collect()
         }
         Outcome::Cands {
@@ -469,17 +623,10 @@ pub fn goto(
 }
 
 /// Resolve what the cursor names, without turning it into locations.
-pub fn analyze<'a>(
-    ix: &'a Index,
-    doc: &'a Doc,
-    an: &'a Analysis,
-    pos: Position,
-    mode: Mode,
-    parsers: &mut Parsers,
-    opts: &ExtractOptions,
-) -> Outcome<'a> {
-    let r = Resolver::new(ix, doc, an);
-    let offset = doc.offset(pos);
+pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) -> Outcome<'a> {
+    let (ix, doc, an, mode) = (q.ix, q.doc, q.an, q.mode);
+    let r = Resolver::new(ix, doc, an, q.others);
+    let offset = doc.offset(q.pos);
     let src = &an.buf[..];
     // The text as written: in `src` macros the parser cannot digest are
     // blanked, but they can be looked up like anything else.
@@ -498,12 +645,21 @@ pub fn analyze<'a>(
         return Outcome::Nothing;
     };
     let name = &raw[word.clone()];
+    if let Some((param, directive)) = macro_param(raw, word.start, name) {
+        return Outcome::Local {
+            name: param,
+            decl: directive,
+        };
+    }
 
+    // A local declaration of something external: only if nothing else is
+    // found.
+    let mut external = None;
     let mut ctx = Ctx::Plain;
     let mut containers: Option<Vec<Vec<u8>>> = None;
     // Macro whose argument the cursor is on (`RUN_TEST_GROUP(G)`).
     let mut invoker: Option<Vec<u8>> = None;
-    if let Some((tref, base)) = an.tree_at(offset, doc.lang, parsers, opts) {
+    if let Some((tref, base)) = an.tree_at(offset, parsers, opts) {
         let tree = tref.get();
         let chunk = &src[base..];
         let node = tree
@@ -512,10 +668,11 @@ pub fn analyze<'a>(
         if src[word.clone()] != *name {
             // Neutralized token: no syntax, but the scope is known.
             if let Some(l) = node.and_then(|n| find_local_at(n, word.start - base, chunk, name)) {
-                return Outcome::Local {
-                    name: base + l.name.start_byte(),
-                    decl: base + l.decl.start_byte()..base + l.decl.end_byte(),
-                };
+                let local = l.outcome(base);
+                if !l.external {
+                    return local;
+                }
+                external = Some(local);
             }
         } else if let Some(node) =
             node.filter(|n| n.byte_range() == (word.start - base..word.end - base))
@@ -523,10 +680,11 @@ pub fn analyze<'a>(
             match node.kind() {
                 "identifier" => {
                     if let Some(l) = find_local(node, chunk, name) {
-                        return Outcome::Local {
-                            name: base + l.name.start_byte(),
-                            decl: base + l.decl.start_byte()..base + l.decl.end_byte(),
-                        };
+                        let local = l.outcome(base);
+                        if !l.external {
+                            return local;
+                        }
+                        external = Some(local);
                     }
                     ctx = Ctx::Ident;
                     invoker = node
@@ -573,10 +731,13 @@ pub fn analyze<'a>(
     }
 
     let mut cands = r.lookup(name);
+    if let (true, Some(local)) = (cands.is_empty(), external) {
+        return local;
+    }
     if let Some(cs) = &containers {
         let filtered: Vec<Cand> = cands
             .iter()
-            .filter(|c| c.kind == SymKind::Field && cs.iter().any(|x| x == c.container))
+            .filter(|c| Ctx::Field.accepts(c) && cs.iter().any(|x| x == c.container))
             .cloned()
             .collect();
         if !filtered.is_empty() {
@@ -701,7 +862,7 @@ fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Ve
             }
             let mut set: Vec<Vec<u8>> = Vec::new();
             for c in r.lookup(text(src, f)) {
-                if c.kind == SymKind::Function && !c.ty.is_empty() {
+                if matches!(c.kind, SymKind::Function | SymKind::MacroFn) && !c.ty.is_empty() {
                     for t in r.equivalents(c.ty) {
                         if !set.contains(&t) {
                             set.push(t);
@@ -722,11 +883,7 @@ pub fn rank<'a>(cands: Vec<Cand<'a>>, ctx: Ctx, mode: Mode) -> Vec<Cand<'a>> {
     if cands.is_empty() {
         return Vec::new();
     }
-    let by_ctx: Vec<Cand> = cands
-        .iter()
-        .filter(|c| ctx.accepts(c.kind))
-        .cloned()
-        .collect();
+    let by_ctx: Vec<Cand> = cands.iter().filter(|c| ctx.accepts(c)).cloned().collect();
     let cands = if by_ctx.is_empty() { cands } else { by_ctx };
     let want_def = mode == Mode::Definition;
     let preferred: Vec<Cand> = cands

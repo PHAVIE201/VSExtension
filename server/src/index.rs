@@ -12,7 +12,7 @@
 //!
 //! No file content and no syntax tree is kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::extract::FileSymbols;
@@ -463,20 +463,26 @@ impl Index {
         true
     }
 
-    /// Remove every file whose key starts with `prefix` + separator (a
-    /// deleted directory).
-    pub fn remove_prefix(&mut self, prefix: &str) -> usize {
+    /// Remove the files with these keys, and every file below a directory
+    /// with one of these keys.
+    pub fn remove_all(&mut self, gone: &HashSet<String>) -> usize {
+        if gone.is_empty() {
+            return 0;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
         let keys: Vec<String> = self
             .by_key
             .keys()
-            .filter(|k| crate::uri::is_within_native(k, prefix) && k.as_str() != prefix)
+            .filter(|k| {
+                gone.contains(k.as_str())
+                    || k.match_indices(sep).any(|(i, _)| gone.contains(&k[..i]))
+            })
             .cloned()
             .collect();
-        let n = keys.len();
-        for k in keys {
-            self.remove_file(&k);
+        for k in &keys {
+            self.remove_file(k);
         }
-        n
+        keys.len()
     }
 
     pub fn clear(&mut self) {
@@ -724,16 +730,24 @@ mod tests {
     }
 
     #[test]
-    fn remove_prefix_handles_dirs() {
+    fn remove_all_handles_files_and_dirs() {
+        let native = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         let mut ix = Index::new();
-        if cfg!(windows) {
-            return;
+        for (k, name) in [
+            ("/r/sub/a.c", "a1"),
+            ("/r/sub/deep/b.c", "b1"),
+            ("/r/subx/c.c", "c1"),
+            ("/r/d.c", "d1"),
+            ("/r/e.c", "e1"),
+        ] {
+            add(&mut ix, &native(k), &format!("int {name};"));
         }
-        add(&mut ix, "/r/sub/a.c", "int a1;");
-        add(&mut ix, "/r/sub/b.c", "int b1;");
-        add(&mut ix, "/r/subx/c.c", "int c1;");
-        assert_eq!(ix.remove_prefix("/r/sub"), 2);
-        assert_eq!(ix.file_count(), 1);
+        let gone = |v: &[&str]| v.iter().map(|k| native(k)).collect::<HashSet<_>>();
+        assert_eq!(ix.remove_all(&gone(&["/r/sub", "/r/d.c", "/r/none"])), 3);
+        assert_eq!(ix.file_count(), 2);
+        assert_eq!(ix.lookup(b"c1").len(), 1);
+        assert_eq!(ix.lookup(b"b1").len(), 0);
+        assert_eq!(ix.remove_all(&HashSet::new()), 0);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod lexer;
 pub mod resolve;
 pub mod scan;
 pub mod server;
+pub mod storage;
 pub mod symbols;
 pub mod text;
 pub mod uri;

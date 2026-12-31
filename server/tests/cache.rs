@@ -198,8 +198,16 @@ fn incremental_updates_from_file_events() {
     std::fs::create_dir_all(f.root.join("build")).unwrap();
     let b = f.root.join("build/gen.c");
     std::fs::write(&b, "int build_symbol;\n").unwrap();
-    l.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": path_to_uri(&o), "type": 1}, {"uri": path_to_uri(&b), "type": 1}]}));
+    std::fs::write(f.root.join("app/last.c"), "int last_symbol;\n").unwrap();
+    l.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": path_to_uri(&o), "type": 1}, {"uri": path_to_uri(&b), "type": 1}, {"uri": l.uri("app/last.c"), "type": 1}]}));
     l.wait_next_ready();
+    assert_eq!(
+        l.request("workspace/symbol", json!({"query": "last_symbol"}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(
         l.request("workspace/symbol", json!({"query": "outside_symbol"}))
             .as_array()

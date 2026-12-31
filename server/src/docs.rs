@@ -10,12 +10,41 @@ use lsp_types::{Position, TextDocumentContentChangeEvent};
 use tree_sitter::Tree;
 
 use crate::extract::{self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_THRESHOLD};
+use crate::index::{FileRec, Index};
+use crate::symbols::SymKind;
 use crate::text::LineIndex;
 
 /// Documents up to this size get live symbols extracted from their text.
 pub const LIVE_SYMBOLS_LIMIT: usize = 8 * 1024 * 1024;
 /// At most this many analyses are kept in memory.
 const MAX_ANALYSES: usize = 4;
+/// Most unsaved documents looked at by one request.
+const MAX_LIVE: usize = 8;
+
+/// An open document of the index whose symbols replace the indexed ones.
+#[derive(Debug)]
+pub struct LiveDoc {
+    pub key: String,
+    pub uri: String,
+    pub analysis: Arc<Analysis>,
+}
+
+impl LiveDoc {
+    pub fn is(&self, f: &FileRec) -> bool {
+        self.key == f.key
+    }
+
+    /// Position of the symbol that was at `line` when it was indexed.
+    pub fn relocate(&self, name: &[u8], kind: SymKind, def: bool, line: u32) -> Option<(u32, u32)> {
+        let fs = self.analysis.symbols.as_ref()?;
+        let id = fs.strings.get(name)?;
+        fs.syms
+            .iter()
+            .filter(|s| s.name == id && s.kind == kind && s.def == def)
+            .min_by_key(|s| s.line.abs_diff(line))
+            .map(|s| (s.line, s.col))
+    }
+}
 
 pub struct Doc {
     pub uri: String,
@@ -23,15 +52,27 @@ pub struct Doc {
     pub key: Option<String>,
     pub text: Arc<String>,
     pub version: i32,
+    /// Changes with every edit and every `didOpen` (versions start over).
+    pub stamp: u64,
+    /// Edited since it was opened or saved.
+    pub dirty: bool,
     pub lang: Lang,
     analysis: Option<Arc<Analysis>>,
     last_used: u64,
+}
+
+impl std::fmt::Debug for Analysis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Analysis(version {})", self.version)
+    }
 }
 
 /// Parsed view of a document version. `buf` is the neutralized text (same
 /// length and line structure as the document).
 pub struct Analysis {
     pub version: i32,
+    /// `C` or `Cpp`.
+    pub lang: Lang,
     pub buf: Vec<u8>,
     pub li: LineIndex,
     /// Whole-document tree (documents up to `CHUNK_THRESHOLD`).
@@ -58,6 +99,7 @@ impl Analysis {
             let li = LineIndex::new(&buf);
             return Analysis {
                 version,
+                lang: e.lang,
                 li,
                 tree: e.tree,
                 boundaries: e.boundaries,
@@ -70,6 +112,7 @@ impl Analysis {
         let li = LineIndex::new(&buf);
         Analysis {
             version,
+            lang: p.lang,
             li,
             tree: None,
             boundaries: p.boundaries,
@@ -84,7 +127,6 @@ impl Analysis {
     pub fn tree_at(
         &self,
         offset: usize,
-        lang: Lang,
         parsers: &mut Parsers,
         opts: &ExtractOptions,
     ) -> Option<(TreeRef<'_>, usize)> {
@@ -97,8 +139,12 @@ impl Analysis {
         let i = self.boundaries.partition_point(|&b| b <= offset);
         let start = if i == 0 { 0 } else { self.boundaries[i - 1] };
         let end = self.boundaries.get(i).copied().unwrap_or(self.buf.len());
-        let (tree, _) =
-            parsers.parse(&self.buf[start..end], lang, opts, &AtomicBool::new(false))?;
+        let (tree, _) = parsers.parse(
+            &self.buf[start..end],
+            self.lang,
+            opts,
+            &AtomicBool::new(false),
+        )?;
         Some((TreeRef::Owned(tree), start))
     }
 }
@@ -161,6 +207,8 @@ impl Doc {
             key,
             text: Arc::new(text),
             version,
+            stamp: 0,
+            dirty: false,
             lang,
             analysis: None,
             last_used: 0,
@@ -201,7 +249,16 @@ impl Docs {
     }
 
     pub fn open(&mut self, uri: String, text: String, version: i32) {
-        self.docs.insert(uri.clone(), Doc::new(uri, text, version));
+        self.tick += 1;
+        let mut doc = Doc::new(uri.clone(), text, version);
+        doc.stamp = self.tick;
+        self.docs.insert(uri, doc);
+    }
+
+    pub fn saved(&mut self, uri: &str) {
+        if let Some(d) = self.docs.get_mut(uri) {
+            d.dirty = false;
+        }
     }
 
     pub fn close(&mut self, uri: &str) {
@@ -214,25 +271,53 @@ impl Docs {
         version: i32,
         changes: Vec<TextDocumentContentChangeEvent>,
     ) {
+        self.tick += 1;
         if let Some(d) = self.docs.get_mut(uri) {
             for c in changes {
                 d.apply(c);
             }
             d.version = version;
+            d.stamp = self.tick;
+            d.dirty = true;
         }
     }
 
-    /// Documents whose cached analysis matches their current text.
-    pub fn live_docs(&self) -> Vec<crate::calls::LiveDoc> {
-        self.docs
+    /// Open documents, other than `except`, that contain one of `words` and
+    /// whose text is not (or may not be) what was indexed: unsaved changes,
+    /// also those the editor restored from an earlier session. `outside`:
+    /// include documents that are not in the index at all.
+    pub fn live(
+        &mut self,
+        ix: &Index,
+        except: Option<&str>,
+        words: &[&[u8]],
+        outside: bool,
+        parsers: &mut Parsers,
+        opts: &ExtractOptions,
+    ) -> Vec<LiveDoc> {
+        let mut uris: Vec<String> = self
+            .docs
             .values()
-            .filter_map(|d| {
-                let a = d.analysis.as_ref()?;
-                (a.version == d.version && a.symbols.is_some()).then(|| crate::calls::LiveDoc {
-                    key: d.key.clone(),
-                    uri: d.uri.clone(),
-                    analysis: a.clone(),
-                })
+            .filter(|d| Some(d.uri.as_str()) != except && d.text.len() <= LIVE_SYMBOLS_LIMIT)
+            .filter(|d| {
+                let rec = d.key.as_deref().and_then(|k| ix.file(ix.file_id(k)?));
+                rec.map_or(outside, |r| d.dirty || r.size != d.text.len() as u64)
+            })
+            .filter(|d| {
+                let text = d.text.as_bytes();
+                words
+                    .iter()
+                    .any(|w| memchr::memmem::find(text, w).is_some())
+            })
+            .map(|d| d.uri.clone())
+            .collect();
+        uris.sort();
+        uris.truncate(MAX_LIVE);
+        uris.into_iter()
+            .filter_map(|uri| {
+                let analysis = self.analysis(&uri, parsers, opts)?;
+                let key = self.get(&uri)?.key.clone().unwrap_or_default();
+                Some(LiveDoc { key, uri, analysis })
             })
             .collect()
     }

@@ -276,7 +276,7 @@ impl Lsp {
 
     /// Wait for the next "ready" notification (after an incremental update).
     pub fn wait_next_ready(&mut self) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let v = self.recv(deadline).expect("no ready notification");
             if v["method"] == "cNavLite/status" && v["params"]["state"] == "ready" {

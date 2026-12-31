@@ -723,6 +723,58 @@ fn prototype_macros_and_parenthesized_names() {
     }
 }
 
+/// Without knowing the types, these can also be read as a multiplication or
+/// as a call.
+#[test]
+fn parenthesized_names_are_functions() {
+    let s = Syms::c(
+        "API void (a_close) (unit_t *u);\nunit_t *(a_make)(unit_t *u);\nAPI unit_t *(a_open) (unit_t *u);\nAPI fn_t (a_hook) (unit_t *u, fn_t f);\nAPI A_INT (a_int) (unit_t *u);\nstatic int (a_max)(int a, int b) { return a_make(0) ? a : b; }\nfn_t (a_def)(void)\n{\n}\nint (*a_ptr)(int a);\nint (a_plain);\n",
+    );
+    let mut got: Vec<_> =
+        s.0.iter()
+            .filter(|x| x.kind != SymKind::Call)
+            .map(|x| (x.name.as_str(), x.kind, x.def))
+            .collect();
+    got.sort_by_key(|x| x.0);
+    use SymKind::*;
+    assert_eq!(
+        got,
+        [
+            ("a_close", Function, false),
+            ("a_def", Function, true),
+            ("a_hook", Function, false),
+            ("a_int", Function, false),
+            ("a_make", Function, false),
+            ("a_max", Function, true),
+            ("a_open", Function, false),
+            ("a_plain", Variable, true),
+            ("a_ptr", Variable, true),
+        ]
+    );
+}
+
+#[test]
+fn cpp_headers_named_h() {
+    let src = "#pragma once\n#include <string>\nclass Shell : public Base {\npublic:\n  explicit Shell(int n);\n  virtual ~Shell();\n  virtual void run(const std::string &a) override;\n  int count() const { return count_; }\nprivate:\n  int count_;\n};\n";
+    let s = Syms::with(src, Lang::Header, &[]);
+    for (name, kind) in [
+        ("Shell", SymKind::Class),
+        ("run", SymKind::Function),
+        ("count", SymKind::Function),
+        ("count_", SymKind::Field),
+    ] {
+        assert!(
+            s.0.iter().any(|x| x.name == name && x.kind == kind),
+            "{name}: {:?}",
+            s.0
+        );
+    }
+    assert!(!s
+        .0
+        .iter()
+        .any(|x| x.name == "public" || x.name == "virtual"));
+}
+
 #[test]
 fn attribute_macros_with_lists_after_a_prototype() {
     let s = Syms::c(

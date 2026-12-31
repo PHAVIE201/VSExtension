@@ -6,12 +6,12 @@
 //! symbols, then a checksum of everything before it. Anything unexpected
 //! (other version, other configuration, bad checksum, truncated file) makes
 //! the loader return an error and the caller re-indexes from scratch.
-//! Writes go to a temporary file in the same directory, which is then
-//! atomically renamed over the previous cache.
+//! This module only produces and reads the bytes; [`crate::storage`] does the
+//! (atomic) file write.
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hash::Checksum;
 use crate::index::{FileRec, Index, Sym};
@@ -21,18 +21,7 @@ const MAGIC: &[u8; 8] = b"CNAVLITE";
 pub const FORMAT_VERSION: u32 = 4;
 /// Serialized symbol: `Sym::raw` (4 words).
 const SYM_BYTES: usize = 16;
-pub const CACHE_FILE: &str = "c-nav-lite.index";
 const MAX_LEN: u64 = 1 << 34;
-
-pub fn cache_path(storage: &Path) -> PathBuf {
-    storage.join(CACHE_FILE)
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".tmp");
-    PathBuf::from(s)
-}
 
 struct W<T: Write> {
     inner: T,
@@ -144,80 +133,70 @@ pub struct Header {
     pub roots: Vec<String>,
 }
 
-/// Write the index atomically to `path`.
-pub fn save(path: &Path, index: &Index, header: &Header) -> io::Result<u64> {
-    let tmp = tmp_path(path);
-    let result = (|| {
-        let f = File::create(&tmp)?;
-        let mut w = W {
-            inner: BufWriter::with_capacity(1 << 20, f),
-            sum: Checksum::default(),
-        };
-        w.bytes(MAGIC)?;
-        w.u32(FORMAT_VERSION)?;
-        w.blob(env!("CARGO_PKG_VERSION").as_bytes())?;
-        w.u64(header.fingerprint)?;
-        w.u64(header.roots.len() as u64)?;
-        for r in &header.roots {
-            w.blob(r.as_bytes())?;
-        }
-        for interner in [&index.names, &index.dirs] {
-            let (arena, ends) = interner.parts();
-            w.blob(arena)?;
-            w.u32s(ends)?;
-        }
-        // Only live files are written; symbols are renumbered accordingly.
-        let live: Vec<(u32, &FileRec)> = index.live_files().collect();
-        w.u64(live.len() as u64)?;
-        let mut start = 0u32;
-        for (_, f) in &live {
-            w.blob(f.path.as_bytes())?;
-            w.blob(f.key.as_bytes())?;
-            w.u64(f.mtime)?;
-            w.u64(f.size)?;
-            w.u32(start)?;
-            w.u32(f.sym_len)?;
-            w.u32(f.dir)?;
-            w.u8(f.deprioritized as u8)?;
-            w.u64(f.bloom.bits.len() as u64)?;
-            let mut buf = Vec::with_capacity(f.bloom.bits.len() * 8);
-            for x in f.bloom.bits.iter() {
-                buf.extend_from_slice(&x.to_le_bytes());
-            }
-            w.bytes(&buf)?;
-            start += f.sym_len;
-        }
-        w.u64(start as u64)?;
-        let mut buf = Vec::with_capacity(SYM_BYTES * 4096);
-        for (_, f) in &live {
-            for s in index.syms.range(f.sym_start, f.sym_len) {
-                for v in s.raw() {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                if buf.len() >= SYM_BYTES * 4096 {
-                    w.bytes(&buf)?;
-                    buf.clear();
-                }
-            }
+/// Write the index to `out`.
+pub fn save(out: impl Write, index: &Index, header: &Header) -> io::Result<()> {
+    let mut w = W {
+        inner: BufWriter::with_capacity(1 << 20, out),
+        sum: Checksum::default(),
+    };
+    w.bytes(MAGIC)?;
+    w.u32(FORMAT_VERSION)?;
+    w.blob(env!("CARGO_PKG_VERSION").as_bytes())?;
+    w.u64(header.fingerprint)?;
+    w.u64(header.roots.len() as u64)?;
+    for r in &header.roots {
+        w.blob(r.as_bytes())?;
+    }
+    for interner in [&index.names, &index.dirs] {
+        let (arena, ends) = interner.parts();
+        w.blob(arena)?;
+        w.u32s(ends)?;
+    }
+    // Only live files are written; symbols are renumbered accordingly.
+    let live: Vec<(u32, &FileRec)> = index.live_files().collect();
+    w.u64(live.len() as u64)?;
+    let mut start = 0u32;
+    for (_, f) in &live {
+        w.blob(f.path.as_bytes())?;
+        w.blob(f.key.as_bytes())?;
+        w.u64(f.mtime)?;
+        w.u64(f.size)?;
+        w.u32(start)?;
+        w.u32(f.sym_len)?;
+        w.u32(f.dir)?;
+        w.u8(f.deprioritized as u8)?;
+        w.u64(f.bloom.bits.len() as u64)?;
+        let mut buf = Vec::with_capacity(f.bloom.bits.len() * 8);
+        for x in f.bloom.bits.iter() {
+            buf.extend_from_slice(&x.to_le_bytes());
         }
         w.bytes(&buf)?;
-        let sum = w.sum.finish();
-        w.inner.write_all(&sum.to_le_bytes())?;
-        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
-        f.sync_all()?;
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(size)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        start += f.sym_len;
     }
-    result
+    w.u64(start as u64)?;
+    let mut buf = Vec::with_capacity(SYM_BYTES * 4096);
+    for (_, f) in &live {
+        for s in index.syms.range(f.sym_start, f.sym_len) {
+            for v in s.raw() {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            if buf.len() >= SYM_BYTES * 4096 {
+                w.bytes(&buf)?;
+                buf.clear();
+            }
+        }
+    }
+    w.bytes(&buf)?;
+    let sum = w.sum.finish();
+    w.inner.write_all(&sum.to_le_bytes())?;
+    w.inner.flush()
 }
 
 /// Load the cache. Errors mean "no usable cache".
 pub fn load(path: &Path, expected_fingerprint: u64) -> io::Result<(Index, Header)> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(bad("not a regular file"));
+    }
     let f = File::open(path)?;
     let total = f.metadata()?.len();
     if total < 16 {
@@ -339,15 +318,14 @@ fn read_rest<T: Read>(r: &mut R<T>, names_len: usize) -> io::Result<Rest> {
     Ok((dirs, files, syms))
 }
 
-/// Remove a leftover temporary file from an interrupted write.
-pub fn cleanup_tmp(path: &Path) {
-    let _ = std::fs::remove_file(tmp_path(path));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::NewFile;
+
+    fn save_to(path: &Path, ix: &Index, h: &Header) {
+        save(File::create(path).unwrap(), ix, h).unwrap();
+    }
 
     fn sample() -> Index {
         let mut ix = Index::new();
@@ -376,17 +354,16 @@ mod tests {
     #[test]
     fn roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let p = cache_path(dir.path());
+        let p = dir.path().join("cache");
         let ix = sample();
-        save(
+        save_to(
             &p,
             &ix,
             &Header {
                 fingerprint: 42,
                 roots: vec!["/r".into()],
             },
-        )
-        .unwrap();
+        );
         let (back, h) = load(&p, 42).unwrap();
         assert_eq!(h.roots, vec!["/r".to_string()]);
         assert_eq!(back.file_count(), 2);
@@ -401,24 +378,20 @@ mod tests {
         assert_eq!((f.mtime, f.size), (7, 9));
         let a = back.file(back.file_id("/r/a.c").unwrap()).unwrap();
         assert!(a.bloom.may_contain(crate::hash::hash_bytes(b"foo")));
-        // Only the cache file is left in the storage directory.
-        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(entries.len(), 1);
     }
 
     #[test]
     fn rejects_wrong_fingerprint_corruption_and_truncation() {
         let dir = tempfile::tempdir().unwrap();
-        let p = cache_path(dir.path());
-        save(
+        let p = dir.path().join("cache");
+        save_to(
             &p,
             &sample(),
             &Header {
                 fingerprint: 1,
                 roots: vec![],
             },
-        )
-        .unwrap();
+        );
         assert!(load(&p, 2).is_err());
         let mut bytes = std::fs::read(&p).unwrap();
         let mid = bytes.len() / 2;

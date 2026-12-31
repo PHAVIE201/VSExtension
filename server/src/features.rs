@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lsp_types::{DocumentSymbol, Location, OneOf, Position, Range, WorkspaceSymbol};
 
-use crate::docs::Analysis;
+use crate::docs::{Analysis, LiveDoc};
 use crate::extract::FileSymbols;
 use crate::hash::hash_bytes;
 use crate::index::Index;
 use crate::lexer::{self, KeywordSet};
 use crate::resolve::loc;
+use crate::scan::{read_text, readable, Root};
 use crate::symbols::SymKind;
 use crate::text::{lossy, utf16_len, LineIndex};
 use crate::uri::path_to_uri;
@@ -84,12 +85,13 @@ pub fn document_symbols(an: &Analysis, ix: &Index, doc_key: Option<&str>) -> Vec
 
 #[allow(deprecated)]
 fn nested(fs: &FileSymbols, buf: &[u8], li: &LineIndex) -> Vec<DocumentSymbol> {
-    // Call sites and the secondary arguments of definition macros (the
-    // group in `TEST(Group, Name)`) are not part of the outline.
+    // Call sites, types local to a function and the secondary arguments of
+    // definition macros (the group in `TEST(Group, Name)`) are not part of
+    // the outline.
     let mut order: Vec<usize> = (0..fs.syms.len())
         .filter(|&i| {
             let s = &fs.syms[i];
-            s.kind != SymKind::Call && (s.kind != SymKind::MacroDecl || s.def)
+            s.kind != SymKind::Call && !s.local && (s.kind != SymKind::MacroDecl || s.def)
         })
         .collect();
     order.sort_by_key(|&i| {
@@ -209,6 +211,7 @@ fn score(name: &[u8], q: &[u8]) -> Option<u8> {
 
 pub fn workspace_symbols(
     ix: &Index,
+    live: &[LiveDoc],
     query: &str,
     max: usize,
     cancel: &AtomicBool,
@@ -259,14 +262,15 @@ pub fn workspace_symbols(
             }
             let Some(f) = ix.file_of(i) else { continue };
             let name = ix.name_str(s.name());
-            let Some(l) = loc(
-                &path_to_uri(Path::new(&f.path)),
-                s.line(),
-                s.col(),
-                utf16_len(name) as u32,
-            ) else {
-                continue;
+            let len = utf16_len(name) as u32;
+            let l = match live.iter().find(|d| d.is(f)) {
+                // Unsaved changes: the symbol may have moved or be gone.
+                Some(d) => d
+                    .relocate(name, s.kind(), s.def(), s.line())
+                    .and_then(|(line, col)| loc(&d.uri, line, col, len)),
+                None => loc(&path_to_uri(Path::new(&f.path)), s.line(), s.col(), len),
             };
+            let Some(l) = l else { continue };
             let container = ix.name_str(s.container());
             out.push(WorkspaceSymbol {
                 name: lossy(name),
@@ -312,27 +316,6 @@ pub fn occurrences(
     hits.into_iter().map(|s| li.position(text, s)).collect()
 }
 
-/// Whether `path` may be read: a regular file (not a symlink), not larger
-/// than `max`, whose real path is inside one of the (canonical) `roots`.
-/// Checked right before every read: the file may have changed since it was
-/// indexed.
-pub fn file_readable(path: &Path, roots: &[String], max: u64) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() && m.len() <= max => {}
-        _ => return false,
-    }
-    crate::indexer::canonical_key(path)
-        .is_some_and(|k| roots.iter().any(|r| crate::uri::is_within_native(&k, r)))
-}
-
-/// Canonical keys of the workspace folders.
-pub fn canonical_roots(roots: &[std::path::PathBuf]) -> Vec<String> {
-    roots
-        .iter()
-        .filter_map(|r| crate::indexer::canonical_key(r))
-        .collect()
-}
-
 /// Input for a references search, prepared on the main thread.
 pub struct RefJob {
     pub name: Vec<u8>,
@@ -347,8 +330,12 @@ pub struct RefJob {
     pub current_dir: Option<String>,
     /// Other open documents (key -> (uri, text)): searched in their live state.
     pub open: Vec<(String, String, std::sync::Arc<String>)>,
+    /// Declarations in documents whose text is not what was indexed:
+    /// (key, line, column) and the keys of these documents.
+    pub live_decls: Vec<(String, u32, u32)>,
+    pub live_keys: Vec<String>,
     /// Workspace folders: files are only read when really inside one.
-    pub roots: Vec<std::path::PathBuf>,
+    pub roots: Vec<Root>,
 }
 
 pub fn references(
@@ -387,7 +374,8 @@ pub fn references(
         let files: Vec<(bool, bool, String, String)> = ix
             .live_files()
             .filter(|(_, f)| {
-                Some(f.key.as_str()) != job.current_key.as_deref() && f.bloom.may_contain(h)
+                Some(f.key.as_str()) != job.current_key.as_deref()
+                    && (f.bloom.may_contain(h) || job.open.iter().any(|o| o.0 == f.key))
             })
             .map(|(_, f)| {
                 (
@@ -405,14 +393,14 @@ pub fn references(
             ix.lookup(&job.name)
                 .into_iter()
                 .filter_map(|i| Some((ix.syms.get(i)?, ix.file_of(i)?)))
-                .filter(|(s, _)| s.kind() != SymKind::Call)
+                .filter(|(s, f)| s.kind() != SymKind::Call && !job.live_keys.contains(&f.key))
                 .map(|(s, f)| (f.key.clone(), s.line(), s.col()))
+                .chain(job.live_decls.iter().cloned())
                 .collect()
         };
         (files, decls)
     };
     files.sort();
-    let roots = canonical_roots(&job.roots);
     if !job.include_declaration {
         if let Some(k) = &job.current_key {
             out.retain(|l| {
@@ -429,10 +417,10 @@ pub fn references(
         let (bytes, uri): (&[u8], String) = match open {
             Some((_, uri, t)) => (t.as_bytes(), uri.clone()),
             None => {
-                if !file_readable(Path::new(&path), &roots, max_file_size) {
+                if !readable(Path::new(&path), &job.roots, max_file_size) {
                     continue;
                 }
-                owned = match std::fs::read(&path) {
+                owned = match read_text(Path::new(&path), max_file_size) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };
@@ -567,7 +555,7 @@ pub struct FallbackJob {
     pub current_key: Option<String>,
     pub current_dir: Option<String>,
     pub open: Vec<(String, String, std::sync::Arc<String>)>,
-    pub roots: Vec<std::path::PathBuf>,
+    pub roots: Vec<Root>,
     pub def_macros: Vec<Box<[u8]>>,
 }
 
@@ -653,7 +641,8 @@ pub fn fallback_definitions(
             .and_then(|d| ix.dirs.get(d.as_bytes()));
         ix.live_files()
             .filter(|(_, f)| {
-                Some(f.key.as_str()) != job.current_key.as_deref() && f.bloom.may_contain(h)
+                Some(f.key.as_str()) != job.current_key.as_deref()
+                    && (f.bloom.may_contain(h) || job.open.iter().any(|o| o.0 == f.key))
             })
             .map(|(_, f)| {
                 (
@@ -666,7 +655,6 @@ pub fn fallback_definitions(
             .collect()
     };
     files.sort();
-    let roots = canonical_roots(&job.roots);
     for (order, (_, _, path, key)) in files.into_iter().enumerate() {
         let best_found = found.iter().filter(|f| f.0 == 0).count();
         if best_found >= FALLBACK_MAX_RESULTS
@@ -681,10 +669,10 @@ pub fn fallback_definitions(
         let (bytes, uri): (&[u8], String) = match job.open.iter().find(|o| o.0 == key) {
             Some((_, uri, t)) => (t.as_bytes(), uri.clone()),
             None => {
-                if !file_readable(Path::new(&path), &roots, max_file_size) {
+                if !readable(Path::new(&path), &job.roots, max_file_size) {
                     continue;
                 }
-                owned = match std::fs::read(&path) {
+                owned = match read_text(Path::new(&path), max_file_size) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };

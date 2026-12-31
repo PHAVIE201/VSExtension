@@ -26,6 +26,8 @@ const MAX_NEST: usize = 100;
 pub enum Lang {
     C,
     Cpp,
+    /// `.h` and `.inc`: C++ if the file uses it, else C.
+    Header,
 }
 
 pub fn lang_for_path(path: &str) -> Lang {
@@ -37,6 +39,7 @@ pub fn lang_for_path(path: &str) -> Lang {
         "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "ipp" | "tpp" | "inl" => {
             Lang::Cpp
         }
+        "h" | "inc" => Lang::Header,
         _ => Lang::C,
     }
 }
@@ -59,6 +62,8 @@ pub struct RawSym {
     pub start: u32,
     pub full_start: u32,
     pub full_end: u32,
+    /// Declared inside a function body.
+    pub local: bool,
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +184,8 @@ impl Parsers {
 
 /// Result of extracting one file.
 pub struct Extracted {
+    /// Language the file was parsed as: `C` or `Cpp`.
+    pub lang: Lang,
     pub symbols: FileSymbols,
     pub bloom: Bloom,
     /// Syntax tree of the whole file (only when requested and the file was
@@ -195,6 +202,8 @@ pub struct Extracted {
 
 /// What the lexical passes found in a file.
 pub struct Prepared {
+    /// `C` or `Cpp`.
+    pub lang: Lang,
     pub includes: Vec<std::ops::Range<usize>>,
     pub boundaries: Vec<usize>,
     pub functions: Vec<FnHead>,
@@ -219,9 +228,15 @@ pub fn prepare(
     let scan = lexer::scan(buf, &opts.keywords, |_, h, _, _| on_ident(h));
     on_macros(buf, &scan.macros);
     lexer::apply_edits(buf, &scan.edits);
+    let lang = match lang {
+        Lang::Header if scan.cpp && opts.cpp_parser => Lang::Cpp,
+        Lang::Header => Lang::C,
+        _ => lang,
+    };
     let d = dialect::analyze(buf, lang == Lang::Cpp, chunk_size);
     lexer::apply_edits(buf, &d.edits);
     Prepared {
+        lang,
         includes: scan.includes,
         boundaries: d.boundaries,
         functions: d.functions,
@@ -265,6 +280,7 @@ pub fn extract_with(
         },
         |raw, macros| add_macros(&mut out, raw, &li, macros),
     );
+    let lang = scan.lang;
     let bloom = Bloom::from_hashes(ids.iter());
     drop(ids);
 
@@ -289,6 +305,7 @@ pub fn extract_with(
                     out: &mut out,
                     cpp,
                     nest: 0,
+                    local: false,
                     opts,
                 };
                 w.top(tree.root_node(), 0, 0);
@@ -303,6 +320,7 @@ pub fn extract_with(
         add_lost_functions(&mut out, buf, &li, &scan.functions);
     }
     Extracted {
+        lang,
         symbols: out,
         bloom,
         incomplete,
@@ -335,6 +353,7 @@ fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[Macro
             start: m.name.start as u32,
             full_start: li.line_start(line as usize) as u32,
             full_end: li.line_end(raw, line as usize) as u32,
+            local: false,
         });
     }
 }
@@ -375,6 +394,7 @@ fn add_lost_functions(out: &mut FileSymbols, buf: &[u8], li: &LineIndex, heads: 
             start,
             full_start: h.start as u32,
             full_end: h.end as u32,
+            local: false,
         });
     }
 }
@@ -387,6 +407,8 @@ struct Walker<'a> {
     out: &'a mut FileSymbols,
     cpp: bool,
     nest: usize,
+    /// Inside a function body.
+    local: bool,
     opts: &'a ExtractOptions,
 }
 
@@ -492,6 +514,7 @@ impl<'a> Walker<'a> {
             start: start as u32,
             full_start: (self.base + full_start) as u32,
             full_end: (self.base + full_end) as u32,
+            local: self.local,
         });
         name_id
     }
@@ -607,9 +630,10 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Record the calls `f(...)` (callee is a plain identifier) inside
-    /// `body` as `Call` symbols of `caller`. Calls through pointers or
-    /// fields are ignored.
+    /// Record what a function body contributes to the index: the calls
+    /// `f(...)` (callee is a plain identifier) as `Call` symbols of `caller`
+    /// (calls through pointers or fields are ignored), and the types declared
+    /// inside (enum constants, fields, typedefs).
     fn calls(&mut self, body: Node, caller: u32) {
         if caller == 0 {
             return;
@@ -620,7 +644,24 @@ impl<'a> Walker<'a> {
         'walk: loop {
             let n = cur.node();
             steps += 1;
-            if n.kind() == "call_expression" {
+            let types = match n.kind() {
+                "type_definition" | "declaration" => true,
+                // `enum { A, B };` without a declarator.
+                "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+                    n.parent().is_some_and(|p| {
+                        matches!(p.kind(), "compound_statement" | "case_statement")
+                            || p.kind().starts_with("preproc_")
+                    })
+                }
+                _ => false,
+            };
+            if types && self.nest < MAX_NEST {
+                self.nest += 1;
+                self.local = true;
+                self.local_types(n);
+                self.local = false;
+                self.nest -= 1;
+            } else if n.kind() == "call_expression" {
                 if let Some(f) = n.child_by_field_name("function") {
                     if f.kind() == "identifier" {
                         let callee = self.intern(self.text(f));
@@ -654,6 +695,26 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+    }
+
+    /// `enum { A, B };`, `typedef struct { ... } T;` or
+    /// `static const struct { ... } table[] = ...;` in a function body. The
+    /// variables themselves are local and not indexed.
+    fn local_types(&mut self, node: Node) {
+        let t = match node.kind() {
+            "type_definition" => return self.typedef(node, 0),
+            "declaration" => node.child_by_field_name("type"),
+            _ => Some(node),
+        };
+        let Some(t) = t else { return };
+        if t.child_by_field_name("body").is_none() {
+            return;
+        }
+        let first = node
+            .child_by_field_name("declarator")
+            .and_then(declarator_name)
+            .map(|(n, _, _)| self.text(n).to_vec());
+        self.type_spec(t, first.as_deref(), 0, false);
     }
 
     fn is_def_macro_name(&self, name: &[u8]) -> bool {
@@ -798,8 +859,6 @@ impl<'a> Walker<'a> {
                 is_extern = true;
             }
         }
-        let is_typedef_like = false;
-        let _ = is_typedef_like;
         let decls = fields(node, "declarator");
         let ty_node = node.child_by_field_name("type");
         let hint = decls
