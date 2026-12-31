@@ -269,17 +269,22 @@ impl<'a> Resolver<'a> {
 
     /// Container names equivalent to type `t` (following typedefs and
     /// macro type hints a few levels).
-    pub fn equivalents(&self, t: &[u8]) -> Vec<Vec<u8>> {
-        let mut out: Vec<Vec<u8>> = vec![t.to_vec()];
+    pub fn equivalents(&self, t: &[u8]) -> Types {
+        self.follow(t, 0)
+    }
+
+    fn follow(&self, t: &[u8], depth: usize) -> Types {
+        let mut out: Types = vec![t.to_vec()];
         let mut i = 0;
         while i < out.len() && out.len() < 16 && i < 8 {
             let cur = out[i].clone();
-            for c in self.lookup(&cur) {
-                if matches!(c.kind, SymKind::Typedef | SymKind::Macro)
-                    && !c.ty.is_empty()
-                    && !out.iter().any(|o| o == c.ty)
-                {
-                    out.push(c.ty.to_vec());
+            if cur.contains(&b'.') {
+                merge(&mut out, self.chain(&cur, depth));
+            } else {
+                for c in self.lookup(&cur) {
+                    if matches!(c.kind, SymKind::Typedef | SymKind::Macro) && !c.ty.is_empty() {
+                        merge(&mut out, [c.ty.to_vec()]);
+                    }
                 }
             }
             i += 1;
@@ -287,11 +292,69 @@ impl<'a> Resolver<'a> {
         out
     }
 
+    /// Types of `NAME.a.b`, the hint of a macro that selects a member. The
+    /// name is a variable, function, macro or type.
+    fn chain(&self, chain: &[u8], depth: usize) -> Types {
+        if depth >= 4 {
+            return Vec::new();
+        }
+        let mut parts = chain.split(|&b| b == b'.');
+        let base = parts.next().unwrap_or_default();
+        let mut set = self.follow(base, depth + 1);
+        merge(&mut set, self.value_types(base, depth + 1));
+        for field in parts {
+            set = self.field_types(&set, field, depth + 1);
+        }
+        set
+    }
+
+    /// Types of the value a name of the program stands for: a variable, a
+    /// macro or what a function returns.
+    fn value_types(&self, name: &[u8], depth: usize) -> Types {
+        let mut set = Vec::new();
+        for c in self.lookup(name) {
+            let value = matches!(
+                c.kind,
+                SymKind::Variable | SymKind::Macro | SymKind::MacroFn | SymKind::Function
+            );
+            if value && !c.ty.is_empty() && !set.iter().any(|t| t == c.ty) {
+                merge(&mut set, self.follow(c.ty, depth));
+            }
+        }
+        set
+    }
+
+    /// Types of the member `field` of one of the types `base`.
+    fn field_types(&self, base: &[Vec<u8>], field: &[u8], depth: usize) -> Types {
+        let mut set = Vec::new();
+        for c in self.lookup(field) {
+            if matches!(c.kind, SymKind::Field | SymKind::Function)
+                && !c.ty.is_empty()
+                && base.iter().any(|b| b == c.container)
+                && !set.iter().any(|t| t == c.ty)
+            {
+                merge(&mut set, self.follow(c.ty, depth));
+            }
+        }
+        set
+    }
+
     pub fn location(&self, c: &Cand) -> Option<Location> {
         match (c.live, c.file) {
             (Some(d), _) => loc(&d.uri, c.line, c.col, c.len),
             (None, Some(f)) => loc(&path_to_uri(Path::new(&f.path)), c.line, c.col, c.len),
             (None, None) => loc(&self.doc.uri, c.line, c.col, c.len),
+        }
+    }
+}
+
+/// Names a type is known by.
+pub type Types = Vec<Vec<u8>>;
+
+fn merge(set: &mut Types, more: impl IntoIterator<Item = Vec<u8>>) {
+    for t in more {
+        if !set.contains(&t) {
+            set.push(t);
         }
     }
 }
@@ -806,74 +869,49 @@ fn find_label<'t>(node: Node<'t>, src: &[u8], name: &[u8]) -> Option<Node<'t>> {
 }
 
 /// Container names (struct/union types) of the value of expression `e`.
-fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Vec<Vec<u8>>> {
+fn expr_containers(r: &Resolver, e: Node, src: &[u8], depth: usize) -> Option<Types> {
     if depth > 16 {
         return None;
     }
-    match e.kind() {
+    let sub = |e: Node| expr_containers(r, e, src, depth + 1);
+    let set = match e.kind() {
         "identifier" => {
             let name = text(src, e);
             if let Some(l) = find_local(e, src, name) {
                 return decl_type(l.decl, src).map(|t| r.equivalents(t));
             }
-            // Global variable / register macro / function pointer, ...
-            let mut set: Vec<Vec<u8>> = Vec::new();
-            for c in r.lookup(name) {
-                if matches!(c.kind, SymKind::Variable | SymKind::Macro) && !c.ty.is_empty() {
-                    for t in r.equivalents(c.ty) {
-                        if !set.contains(&t) {
-                            set.push(t);
-                        }
-                    }
-                }
-            }
-            (!set.is_empty()).then_some(set)
+            r.value_types(name, 0)
         }
         "field_expression" => {
-            let base = expr_containers(r, e.child_by_field_name("argument")?, src, depth + 1)?;
-            let field = text(src, e.child_by_field_name("field")?);
-            let mut set: Vec<Vec<u8>> = Vec::new();
-            for c in r.lookup(field) {
-                if c.kind == SymKind::Field
-                    && !c.ty.is_empty()
-                    && base.iter().any(|b| b == c.container)
-                {
-                    for t in r.equivalents(c.ty) {
-                        if !set.contains(&t) {
-                            set.push(t);
-                        }
-                    }
-                }
-            }
-            (!set.is_empty()).then_some(set)
+            let base = sub(e.child_by_field_name("argument")?)?;
+            r.field_types(&base, text(src, e.child_by_field_name("field")?), 0)
         }
-        "parenthesized_expression" => expr_containers(r, named_children(e).next()?, src, depth + 1),
-        "pointer_expression" | "subscript_expression" => {
-            expr_containers(r, e.child_by_field_name("argument")?, src, depth + 1)
+        "cast_expression" => r.equivalents(type_node_name(e.child_by_field_name("type")?, src)?),
+        // The value of a call: what the function, macro or function pointer
+        // returns, which is also the type of its declaration.
+        "call_expression" => return sub(e.child_by_field_name("function")?),
+        "parenthesized_expression" => return sub(named_children(e).next()?),
+        "pointer_expression" | "subscript_expression" | "update_expression" => {
+            return sub(e.child_by_field_name("argument")?);
         }
-        "cast_expression" => {
-            let t = e.child_by_field_name("type")?;
-            type_node_name(t, src).map(|t| r.equivalents(t))
+        "assignment_expression" => return sub(e.child_by_field_name("left")?),
+        "comma_expression" => return sub(e.child_by_field_name("right")?),
+        "conditional_expression" => {
+            return e
+                .child_by_field_name("consequence")
+                .and_then(sub)
+                .or_else(|| sub(e.child_by_field_name("alternative")?));
         }
-        "call_expression" => {
-            let f = e.child_by_field_name("function")?;
-            if f.kind() != "identifier" {
-                return None;
-            }
-            let mut set: Vec<Vec<u8>> = Vec::new();
-            for c in r.lookup(text(src, f)) {
-                if matches!(c.kind, SymKind::Function | SymKind::MacroFn) && !c.ty.is_empty() {
-                    for t in r.equivalents(c.ty) {
-                        if !set.contains(&t) {
-                            set.push(t);
-                        }
-                    }
-                }
-            }
-            (!set.is_empty()).then_some(set)
+        // `(p + 1)->x`, `(1 + p)->x`
+        "binary_expression" => {
+            return e
+                .child_by_field_name("left")
+                .and_then(sub)
+                .or_else(|| sub(e.child_by_field_name("right")?));
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (!set.is_empty()).then_some(set)
 }
 
 /// Context filter, definition/declaration preference, priority grouping:

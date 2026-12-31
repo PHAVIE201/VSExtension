@@ -331,12 +331,22 @@ pub fn extract_with(
 }
 
 fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[MacroDef]) {
+    let mut chain = Vec::new();
     for m in macros {
         let name = out.strings.intern(&raw[m.name.clone()]);
-        let ty =
-            m.ty.clone()
-                .map(|r| out.strings.intern(&raw[r]))
-                .unwrap_or(0);
+        let ty = match &m.ty {
+            Some(r) if !m.fields.is_empty() => {
+                chain.clear();
+                chain.extend_from_slice(&raw[r.clone()]);
+                for f in &m.fields {
+                    chain.push(b'.');
+                    chain.extend_from_slice(&raw[f.clone()]);
+                }
+                out.strings.intern(&chain)
+            }
+            Some(r) => out.strings.intern(&raw[r.clone()]),
+            None => 0,
+        };
         let (line, col) = li.position(raw, m.name.start);
         out.syms.push(RawSym {
             name,

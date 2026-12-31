@@ -172,6 +172,8 @@ pub struct MacroDef {
     /// Type hint taken from the body, e.g. `st_rscfd` for
     /// `#define RSCFD0 (*(volatile struct st_rscfd *)0xFFD00000)`.
     pub ty: Option<Range<usize>>,
+    /// Members selected from it: `#define CFG0 (RSCFD0.CH[0].CFG)`.
+    pub fields: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +236,9 @@ enum Lead {
     /// `extern "C"` or `namespace ...`: the block does not nest.
     Block,
 }
+
+/// Tokens kept of the body of a `#define`.
+const MAX_BODY: usize = 64;
 
 /// Body token of a `#define`, for the type hint.
 #[derive(Clone)]
@@ -301,7 +306,10 @@ pub fn scan(
     macro_rules! end_directive {
         () => {{
             if let Some(mut m) = cur_macro.take() {
-                m.ty = type_hint(text, &body);
+                match member_chain(text, &body) {
+                    Some((base, fields)) => (m.ty, m.fields) = (Some(base), fields),
+                    None => m.ty = type_hint(text, &body),
+                }
                 r.macros.push(m);
             }
             body.clear();
@@ -472,6 +480,7 @@ pub fn scan(
                             name: s..k,
                             function_like: fl,
                             ty: None,
+                            fields: Vec::new(),
                         });
                         // The parameter list is not part of the body.
                         while fl && k < n && text[k] != b')' {
@@ -536,7 +545,7 @@ pub fn scan(
                     }
                     Dir::Define => {
                         dir_tokens += 1;
-                        if body.len() < 64 {
+                        if body.len() < MAX_BODY {
                             body.push(BodyTok::Ident(s..i));
                         }
                     }
@@ -550,7 +559,7 @@ pub fn scan(
                     lead = Lead::None;
                 } else {
                     dir_tokens += 1;
-                    if dir == Dir::Define && body.len() < 64 {
+                    if dir == Dir::Define && body.len() < MAX_BODY {
                         body.push(BodyTok::Punct(b'0'));
                     }
                 }
@@ -596,7 +605,7 @@ pub fn scan(
                     }
                 } else {
                     dir_tokens += 1;
-                    if dir == Dir::Define && body.len() < 64 {
+                    if dir == Dir::Define && body.len() < MAX_BODY {
                         body.push(BodyTok::Punct(b));
                     }
                 }
@@ -873,6 +882,137 @@ pub fn apply_edits(buf: &mut [u8], edits: &[Edit]) {
     }
 }
 
+/// A macro body that selects a member: the name its type starts from (a
+/// variable, macro or type) and the members, e.g. `RSCFD0`, `CH`, `CFG` for
+/// `(RSCFD0.CH[(n)].CFG)`.
+fn member_chain(text: &[u8], body: &[BodyTok]) -> Option<(Range<usize>, Vec<Range<usize>>)> {
+    if body.len() >= MAX_BODY
+        || !body
+            .iter()
+            .any(|t| matches!(t, BodyTok::Punct(b'.' | b'>')))
+    {
+        return None;
+    }
+    let mut p = ChainParser {
+        text,
+        toks: body,
+        at: 0,
+        fields: Vec::new(),
+    };
+    let base = p.expression(0)?;
+    (p.at == body.len() && !p.fields.is_empty()).then_some((base?, p.fields))
+}
+
+struct ChainParser<'a> {
+    text: &'a [u8],
+    toks: &'a [BodyTok],
+    at: usize,
+    fields: Vec<Range<usize>>,
+}
+
+impl ChainParser<'_> {
+    fn eat(&mut self, c: u8) -> bool {
+        let ok = matches!(self.toks.get(self.at), Some(BodyTok::Punct(p)) if *p == c);
+        self.at += ok as usize;
+        ok
+    }
+
+    fn ident(&mut self) -> Option<Range<usize>> {
+        let Some(BodyTok::Ident(r)) = self.toks.get(self.at) else {
+            return None;
+        };
+        self.at += 1;
+        Some(r.clone())
+    }
+
+    /// Skip to the token after the bracket that closes the open one.
+    fn skip_brackets(&mut self) -> Option<()> {
+        let mut depth = 1;
+        while depth > 0 {
+            match self.toks.get(self.at)? {
+                BodyTok::Punct(b'(' | b'[') => depth += 1,
+                BodyTok::Punct(b')' | b']') => depth -= 1,
+                _ => {}
+            }
+            self.at += 1;
+        }
+        Some(())
+    }
+
+    /// `(volatile struct st_x *)`: the name of the type.
+    fn cast(&mut self) -> Option<Range<usize>> {
+        let start = self.at;
+        let mut name: Option<Range<usize>> = None;
+        let mut tagged = false;
+        if self.eat(b'(') {
+            while let Some(r) = self.ident() {
+                let word = &self.text[r.clone()];
+                if word == b"struct" || word == b"union" {
+                    (name, tagged) = (None, true);
+                } else if name.is_none() && (tagged || !QUALIFIERS.contains(&word)) {
+                    name = Some(r);
+                }
+                if self.eat(b'*') {
+                    while self.eat(b'*') || self.ident().is_some() {}
+                    if self.eat(b')') {
+                        return name;
+                    }
+                    break;
+                }
+            }
+        }
+        self.at = start;
+        None
+    }
+
+    /// A unary or postfix expression. The inner `None`: no name to start from.
+    fn expression(&mut self, depth: u32) -> Option<Option<Range<usize>>> {
+        if depth > 16 {
+            return None;
+        }
+        if self.eat(b'*') || self.eat(b'&') {
+            return self.expression(depth + 1);
+        }
+        if let Some(ty) = self.cast() {
+            // What is cast does not matter.
+            self.expression(depth + 1)?;
+            self.fields.clear();
+            return Some(Some(ty));
+        }
+        let base = if self.eat(b'(') {
+            let start = self.at;
+            match self.expression(depth + 1) {
+                Some(b) if self.eat(b')') => b,
+                _ => {
+                    // `(BASE + (n) * 4)`
+                    self.at = start;
+                    self.fields.clear();
+                    self.skip_brackets()?;
+                    None
+                }
+            }
+        } else if self.eat(b'0') {
+            None
+        } else {
+            let r = self.ident()?;
+            if NOT_TYPE_NAMES.contains(&&self.text[r.clone()]) {
+                return None;
+            }
+            Some(r)
+        };
+        loop {
+            if self.eat(b'[') || self.eat(b'(') {
+                self.skip_brackets()?;
+            } else if self.eat(b'.') || self.eat(b'-') && self.eat(b'>') {
+                let r = self.ident()?;
+                self.fields.push(r);
+            } else {
+                return Some(base);
+            }
+        }
+    }
+}
+
 fn type_hint(text: &[u8], body: &[BodyTok]) -> Option<Range<usize>> {
     let ident = |t: &BodyTok| match t {
         BodyTok::Ident(r) => Some(r.clone()),
@@ -963,6 +1103,44 @@ mod tests {
         assert_eq!(names(src, &r), vec!["A", "B", "E", "G"]);
         assert!(!r.macros[0].function_like);
         assert!(r.macros[1].function_like);
+    }
+
+    #[test]
+    fn macros_that_select_members() {
+        let chain = |body: &str| {
+            let src = format!("#define M(n) {body}\n");
+            let m = &run(&src).0.macros[0];
+            let mut out = m.ty.clone().map_or("-", |r| &src[r]).to_string();
+            for f in &m.fields {
+                out = format!("{out}.{}", &src[f.clone()]);
+            }
+            out
+        };
+        for (body, want) in [
+            ("CAN9.CTL", "CAN9.CTL"),
+            ("(CAN9.MB[(n)].ID.BIT.EN)", "CAN9.MB.ID.BIT.EN"),
+            ("(&(CAN9->MB[(n) + 1]))", "CAN9.MB"),
+            (
+                "(((volatile struct st_can __far *)0xFFD0u)->CTL)",
+                "st_can.CTL",
+            ),
+            ("(((Can_Type *)(BASE + (n) * 0x10u))->A.B)", "Can_Type.A.B"),
+            ("((*(Can_Type *)&raw.x).A)", "Can_Type.A"),
+            ("get(n)->A", "get.A"),
+            ("(((A)).B)", "A.B"),
+            // Not a member of something known.
+            ("(CAN9.CTL + 1)", "-"),
+            ("((CAN9.CTL & 1u) != 0u)", "-"),
+            ("(0x10)->A", "-"),
+            ("(n.)", "-"),
+            ("((((", "-"),
+            ("(Can_Type *)p->q", "Can_Type"),
+            ("((volatile struct st_can *)CAN9.base)", "st_can"),
+        ] {
+            assert_eq!(chain(body), want, "{body}");
+        }
+        assert_eq!(chain(&"(".repeat(5000)), "-");
+        assert_eq!(chain(&format!("a{}", ".b".repeat(5000))), "-");
     }
 
     #[test]

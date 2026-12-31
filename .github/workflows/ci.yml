@@ -106,13 +106,16 @@ jobs:
       - name: End-to-end tests
         shell: bash
         run: |
-          unzip -q "c-nav-lite-${{ matrix.vsce_target }}.vsix" -d "$RUNNER_TEMP/vsix"
-          cd client
+          vsix="c-nav-lite-${{ matrix.vsce_target }}.vsix"
           if [ "$RUNNER_OS" = Linux ]; then
+            unzip -q "$vsix" -d "$RUNNER_TEMP/vsix" # keeps the executable bit
+            cd client
             xvfb-run -a node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
             # The oldest version the manifest allows.
             VSCODE_VERSION=1.82.0 xvfb-run -a node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
           else
+            python -m zipfile -e "$vsix" "$RUNNER_TEMP/vsix"
+            cd client
             node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
           fi
 
