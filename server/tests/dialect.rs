@@ -4,10 +4,51 @@
 
 use std::sync::atomic::AtomicBool;
 
-use c_nav_lite::extract::{extract, ExtractOptions, Lang, Parsers};
+use c_nav_lite::extract::{extract_with, lang_for_path, ExtractOptions, Extracted, Lang, Parsers};
 use c_nav_lite::lexer::KeywordSet;
 use c_nav_lite::symbols::SymKind;
 use c_nav_lite::text::lossy;
+
+/// The symbols of `text` from the short form the index is made of and from
+/// the whole text, as for an open document.
+fn both(text: &[u8], lang: Lang, opts: &ExtractOptions) -> [Extracted; 2] {
+    [false, true].map(|whole| {
+        let never = AtomicBool::new(false);
+        let mut buf = text.to_vec();
+        extract_with(
+            &mut buf,
+            lang,
+            &mut Parsers::new(),
+            opts,
+            &never,
+            false,
+            whole,
+        )
+    })
+}
+
+fn places(e: &Extracted) -> Vec<String> {
+    let s = &e.symbols;
+    let mut all: Vec<String> = s
+        .syms
+        .iter()
+        .map(|x| {
+            let of = [
+                s.name(x),
+                s.strings.resolve(x.container),
+                s.strings.resolve(x.ty),
+            ]
+            .map(lossy);
+            let range = (x.start, x.full_start, x.full_end);
+            format!(
+                "{of:?} {:?} {} {}:{} {range:?}",
+                x.kind, x.def, x.line, x.col
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct S {
@@ -27,15 +68,8 @@ impl Syms {
             keywords: KeywordSet::new(&extra, true),
             ..ExtractOptions::default()
         };
-        let mut buf = src.as_bytes().to_vec();
-        let e = extract(
-            &mut buf,
-            lang,
-            &mut Parsers::new(),
-            &opts,
-            &AtomicBool::new(false),
-            false,
-        );
+        let [e, whole] = both(src.as_bytes(), lang, &opts);
+        assert_eq!(places(&e), places(&whole), "{src}");
         let s = &e.symbols;
         // Positions must point at the name in the original text.
         for x in &s.syms {
@@ -805,4 +839,74 @@ fn every_header_of_a_shared_body_is_found() {
             s.expect(f, Function, true);
         }
     }
+}
+
+#[test]
+fn labels_before_directives() {
+    let s = Syms::c(
+        "int before(void)\n{\n#if RESTART\n    if (state() == 1) { goto next; }\nnext:\n#endif\n\
+         \x20   first();\n#ifdef B\n    second();\nlast: /* x */\n#endif\n    third();\n    return 0;\n}\n\
+         int after(void) { return fourth(); }\n",
+    );
+    for f in ["before", "after"] {
+        s.expect(f, Function, true);
+    }
+    for (call, by) in [
+        ("state", "before"),
+        ("first", "before"),
+        ("second", "before"),
+        ("third", "before"),
+        ("fourth", "after"),
+    ] {
+        assert_eq!(s.expect(call, Call, false).container, by);
+    }
+}
+
+#[test]
+fn assembler_functions() {
+    let s = Syms::c(
+        "#pragma inline_asm yield_isr, (wait(size=4))\n\
+         static void yield_isr(void)\n{\n    MOV.L #_current, R15 ; it's a comment\n    \
+         BSR.A _switch\n    MVTIPL #15\n    ; f(x) = 1\n    }\n\
+         static void wait(void) { NOP\n }\n\
+         void start(void) { yield_isr(); }\n\
+         __ASM uint32_t get_sp(void)\n{\n    MRS r0, msp\n    BX lr\n}\n\
+         uint32_t rev(uint32_t v)\n{\n    register uint32_t r __ASM(\"r0\");\n    \
+         __ASM volatile (\"rev %0, %1\" : \"=r\" (r) : \"r\" (get(v)));\n    return r;\n}\n",
+    );
+    for f in ["yield_isr", "wait", "start", "get_sp", "rev"] {
+        s.expect(f, Function, true);
+    }
+    let calls: Vec<_> = s.0.iter().filter(|x| x.kind == Call).collect();
+    let calls: Vec<_> = calls.iter().map(|x| (&*x.name, &*x.container)).collect();
+    assert_eq!(calls, [("yield_isr", "start"), ("get", "rev")]);
+    for junk in ["MOV", "R15", "_switch", "NOP", "BX", "lr", "msp", "__ASM"] {
+        s.none(junk);
+    }
+}
+
+/// The index is made from a short form of the text (`compact`), open documents
+/// from the whole text.
+#[test]
+fn short_form_of_real_files() {
+    let mut dirs = vec![std::path::PathBuf::from("../testdata")];
+    let mut files = 0;
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                // (Broken code may give other symbols.)
+                if !path.ends_with("broken") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let text = std::fs::read(&path).unwrap();
+            let lang = lang_for_path(&path.to_string_lossy());
+            let [short, whole] = both(&text, lang, &ExtractOptions::default());
+            assert_eq!(places(&short), places(&whole), "{path:?}");
+            files += 1;
+        }
+    }
+    assert!(files > 20, "{files}");
 }

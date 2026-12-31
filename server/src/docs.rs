@@ -9,7 +9,9 @@ use std::sync::Arc;
 use lsp_types::{Position, TextDocumentContentChangeEvent};
 use tree_sitter::Tree;
 
-use crate::extract::{self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_THRESHOLD};
+use crate::extract::{
+    self, ExtractOptions, FileSymbols, Lang, Parsers, CHUNK_THRESHOLD, DOC_CHUNK_SIZE,
+};
 use crate::index::{FileRec, Index};
 use crate::symbols::SymKind;
 use crate::text::LineIndex;
@@ -108,7 +110,7 @@ impl Analysis {
                 buf,
             };
         }
-        let p = extract::prepare(&mut buf, lang, opts, |_| {}, |_, _| {});
+        let p = extract::prepare(&mut buf, lang, opts, DOC_CHUNK_SIZE, |_| {}, |_, _| {});
         let li = LineIndex::new(&buf);
         Analysis {
             version,

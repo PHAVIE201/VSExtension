@@ -272,7 +272,11 @@ pub fn workspace_symbols(
                 None => loc(&path_to_uri(Path::new(&f.path)), s.line(), s.col(), len),
             };
             let Some(l) = l else { continue };
-            let container = ix.name_str(s.container());
+            let container = match s.kind() {
+                // Members of its value, for `resolve`.
+                SymKind::Macro | SymKind::MacroFn => b"",
+                _ => ix.name_str(s.container()),
+            };
             out.push(WorkspaceSymbol {
                 name: lossy(name),
                 kind: s.kind().lsp(),
@@ -535,20 +539,13 @@ pub fn is_keyword(name: &[u8]) -> bool {
     KEYWORDS.iter().any(|k| k.as_bytes() == name)
 }
 
-/// Whether an identifier of code (not of a comment or a string) starts at
-/// byte `at` of `text`.
-pub fn is_code_identifier(text: &[u8], at: usize, keywords: &KeywordSet) -> bool {
-    let mut found = false;
-    lexer::scan(text, keywords, |_, _, start, _| found |= start == at);
-    found
-}
-
 /// Fallback when Go to Definition finds nothing: top-level occurrences of
 /// the name (brace depth 0), lines that start with a definition macro first.
 pub struct FallbackJob {
     pub name: Vec<u8>,
-    /// (uri, text) of the open document, searched first.
-    pub current: Option<(String, std::sync::Arc<String>)>,
+    /// (uri, text) of the open document, searched first, and the offset of
+    /// the name in it.
+    pub current: (String, std::sync::Arc<String>, usize),
     pub current_key: Option<String>,
     pub current_dir: Option<String>,
     pub open: Vec<(String, String, std::sync::Arc<String>)>,
@@ -610,50 +607,66 @@ fn declares_member(text: &[u8], at: usize, len: usize) -> bool {
 
 /// Top-level occurrences of `name` in `text`: (line, column, class) where
 /// class 0 = the line starts with a definition macro, 1 = other code,
-/// 2 = preprocessor line.
+/// 2 = preprocessor line. `None`: there is no code at `at` (but a comment or
+/// a string).
 fn top_level_hits(
     text: &[u8],
     name: &[u8],
     keywords: &KeywordSet,
     def_macros: &[Box<[u8]>],
     member: bool,
-) -> Vec<(u32, u32, u8)> {
+    at: Option<usize>,
+) -> Option<Vec<(u32, u32, u8)>> {
     let h = hash_bytes(name);
     let mut hits = Vec::new();
+    let mut code = at.is_none();
     lexer::scan(text, keywords, |id, ih, start, depth| {
+        code |= Some(start) == at;
         if depth == 0 && ih == h && id == name {
             hits.push(start);
         }
     });
+    if !code {
+        return None;
+    }
     if member {
         hits.retain(|&s| declares_member(text, s, name.len()));
     }
-    if hits.is_empty() {
-        return Vec::new();
+    // Only the first ones of every class can be shown.
+    let mut room = [FALLBACK_MAX_RESULTS; 3];
+    let mut best: Vec<(usize, u8)> = Vec::new();
+    for s in hits {
+        let ls = memchr::memrchr2(b'\n', b'\r', &text[..s]).map_or(0, |p| p + 1);
+        let t = text[ls..].trim_ascii_start();
+        let first: &[u8] = &t[..t
+            .iter()
+            .position(|&b| !crate::text::is_ident_char(b))
+            .unwrap_or(t.len())];
+        let class = if member {
+            0
+        } else if t.starts_with(b"#") {
+            2
+        } else if def_macros.iter().any(|m| &**m == first) {
+            0
+        } else {
+            1
+        };
+        if room[class] > 0 {
+            room[class] -= 1;
+            best.push((s, class as u8));
+        } else if room == [0; 3] {
+            break;
+        }
+    }
+    if best.is_empty() {
+        return Some(Vec::new());
     }
     let li = LineIndex::new(text);
-    hits.into_iter()
-        .map(|s| {
-            let (l, c) = li.position(text, s);
-            let ls = li.line_start(l as usize);
-            let line = &text[ls..li.line_end(text, l as usize)];
-            let t = line.trim_ascii_start();
-            let first: &[u8] = &t[..t
-                .iter()
-                .position(|&b| !crate::text::is_ident_char(b))
-                .unwrap_or(t.len())];
-            let class = if member {
-                0
-            } else if t.starts_with(b"#") {
-                2
-            } else if def_macros.iter().any(|m| &**m == first) {
-                0
-            } else {
-                1
-            };
-            (l, c, class)
-        })
-        .collect()
+    let place = |(s, class)| {
+        let (l, c) = li.position(text, s);
+        (l, c, class)
+    };
+    Some(best.into_iter().map(place).collect())
 }
 
 pub fn fallback_definitions(
@@ -667,21 +680,18 @@ pub fn fallback_definitions(
     if name.is_empty() || !crate::text::is_ident_start(name[0]) || is_keyword(name) {
         return Vec::new();
     }
-    let started = std::time::Instant::now();
     let len = utf16_len(name) as u32;
     // (class, file order, line, col, uri)
     let mut found: Vec<(u8, usize, u32, u32, String)> = Vec::new();
-    if let Some((uri, text)) = &job.current {
-        for (l, c, k) in top_level_hits(
-            text.as_bytes(),
-            name,
-            keywords,
-            &job.def_macros,
-            job.member.is_some(),
-        ) {
-            found.push((k, 0, l, c, uri.clone()));
-        }
-    }
+    let member = job.member.is_some();
+    let (uri, text, at) = &job.current;
+    let text = text.as_bytes();
+    let Some(hits) = top_level_hits(text, name, keywords, &job.def_macros, member, Some(*at))
+    else {
+        return job.others;
+    };
+    found.extend(hits.into_iter().map(|(l, c, k)| (k, 0, l, c, uri.clone())));
+    let started = std::time::Instant::now();
     let h = hash_bytes(name);
     let mut files: Vec<_> = {
         let ix = match ix_lock.read() {
@@ -737,9 +747,8 @@ pub fn fallback_definitions(
                 (&owned[..], path_to_uri(Path::new(&path)))
             }
         };
-        for (l, c, k) in
-            top_level_hits(bytes, name, keywords, &job.def_macros, job.member.is_some())
-        {
+        let hits = top_level_hits(bytes, name, keywords, &job.def_macros, member, None);
+        for (l, c, k) in hits.unwrap_or_default() {
             found.push((k, order + 1, l, c, uri.clone()));
         }
     }
@@ -764,16 +773,19 @@ mod tests {
         let m: Vec<Box<[u8]>> = vec![b"DECLARE_IT"[..].into()];
         let t = b"DECLARE_IT(Foo);\nint x = Foo;\nvoid f(void) { Foo(); }\n#ifdef Foo\n#endif\n";
         assert_eq!(
-            top_level_hits(t, b"Foo", &kw, &m, false),
-            vec![(0, 11, 0), (1, 8, 1), (3, 7, 2)]
+            top_level_hits(t, b"Foo", &kw, &m, false, None),
+            Some(vec![(0, 11, 0), (1, 8, 1), (3, 7, 2)])
         );
         assert!(is_keyword(b"return") && !is_keyword(b"Foo"));
         let t = b"int a; /* b */ char *s = \"c\"; d;";
-        let at = |w: &[u8]| t.windows(w.len()).position(|x| x == w).unwrap();
-        assert!(is_code_identifier(t, at(b"a"), &kw));
-        assert!(is_code_identifier(t, at(b"d;"), &kw));
-        assert!(!is_code_identifier(t, at(b"b "), &kw));
-        assert!(!is_code_identifier(t, at(b"c\""), &kw));
+        let hits = |at: &str, name: &str| {
+            let at = std::str::from_utf8(t).unwrap().find(at);
+            top_level_hits(t, name.as_bytes(), &kw, &m, false, at)
+        };
+        assert_eq!(hits("a;", "a"), Some(vec![(0, 4, 1)]));
+        assert_eq!(hits("d;", "d"), Some(vec![(0, 30, 1)]));
+        assert_eq!(hits("b */", "b"), None);
+        assert_eq!(hits("c\"", "c"), None);
     }
 
     #[test]

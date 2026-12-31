@@ -10,6 +10,7 @@
 //! 4. ranking: same file > same directory > directly included > rest,
 //!    definitions over declarations, non-test folders over test folders.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -111,6 +112,16 @@ fn is_source_file(path: &str) -> bool {
 }
 
 impl Cand<'_> {
+    /// The type of the symbol. For a macro what its value starts from, with
+    /// the members it selects: `RSCFD0.CH.CFG`.
+    fn hint(&self) -> Cow<'_, [u8]> {
+        if self.kind.is_macro() && !self.container.is_empty() {
+            Cow::Owned([self.ty, self.container].concat())
+        } else {
+            Cow::Borrowed(self.ty)
+        }
+    }
+
     /// Lower is better. What the file itself defines is what the name means
     /// there; everywhere else `preferPaths` decide first.
     fn priority(&self) -> (bool, bool, bool, u8, bool) {
@@ -321,7 +332,7 @@ impl<'a> Resolver<'a> {
                 for c in self.lookup(&cur) {
                     // (A macro without parameters has no `PARAM_HINT`.)
                     if matches!(c.kind, SymKind::Typedef | SymKind::Macro) && !c.ty.is_empty() {
-                        merge(&mut out, [c.ty.to_vec()]);
+                        merge(&mut out, [c.hint().into_owned()]);
                     }
                 }
             }
@@ -355,9 +366,12 @@ impl<'a> Resolver<'a> {
                 c.kind,
                 SymKind::Variable | SymKind::Macro | SymKind::MacroFn | SymKind::Function
             );
-            if value && !c.ty.is_empty() && c.ty[0] != PARAM_HINT && !set.iter().any(|t| t == c.ty)
+            if value
+                && !c.ty.is_empty()
+                && c.ty[0] != PARAM_HINT
+                && !set.iter().any(|t| *t == *c.hint())
             {
-                merge(&mut set, self.follow(c.ty, depth));
+                merge(&mut set, self.follow(&c.hint(), depth));
             }
         }
         set
@@ -368,11 +382,11 @@ impl<'a> Resolver<'a> {
     fn call_types(&self, name: &[u8], arg: impl Fn(usize) -> Option<Types>) -> Types {
         let mut set = self.value_types(name, 0);
         for c in self.lookup(name) {
-            let [PARAM_HINT, k, fields @ ..] = c.ty else {
+            let [PARAM_HINT, k] = c.ty else {
                 continue;
             };
             let mut types = arg(k.wrapping_sub(b'0') as usize).unwrap_or_default();
-            for f in fields.split(|&b| b == b'.').skip(1) {
+            for f in c.container.split(|&b| b == b'.').skip(1) {
                 types = self.field_types(&types, f, 0);
             }
             merge(&mut set, types);
@@ -884,11 +898,11 @@ pub fn goto(q: &Query, parsers: &mut Parsers, opts: &ExtractOptions) -> (Vec<Loc
 pub fn analyze<'a>(q: &Query<'a>, parsers: &mut Parsers, opts: &ExtractOptions) -> Outcome<'a> {
     let (ix, doc, an, mode) = (q.ix, q.doc, q.an, q.mode);
     let r = Resolver::new(ix, doc, an, q.others);
-    let offset = doc.offset(q.pos);
     let src = &an.buf[..];
     // The text as written: in `src` macros the parser cannot digest are
     // blanked, but they can be looked up like anything else.
     let raw = doc.text.as_bytes();
+    let offset = an.li.offset(raw, q.pos.line, q.pos.character);
 
     // 1. #include
     let line = an.li.line_of(offset);

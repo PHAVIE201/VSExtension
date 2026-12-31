@@ -99,7 +99,7 @@ fn classify(w: &[u8]) -> Cls {
         b"struct" | b"union" | b"class" => Cls::Aggr,
         b"enum" => Cls::Enum,
         b"__attribute__" | b"__attribute" | b"__declspec" | b"_Alignas" | b"alignas" => Cls::Attr,
-        b"asm" | b"__asm" | b"__asm__" => Cls::Asm,
+        b"asm" | b"__asm" | b"__asm__" | b"__ASM" => Cls::Asm,
         b"return" | b"if" | b"else" | b"for" | b"while" | b"do" | b"switch" | b"case"
         | b"default" | b"goto" | b"break" | b"continue" | b"sizeof" => Cls::Stmt,
         b"namespace" => Cls::Namespace,
@@ -265,6 +265,10 @@ struct Pass<'a> {
     alt_heads: Vec<Range<usize>>,
     /// Macros seen behind the parameter list of a function.
     attributes: Vec<&'a [u8]>,
+    /// Functions named by `#pragma inline_asm` (Renesas).
+    inline_asm: Vec<&'a [u8]>,
+    /// End of the last `label:`.
+    label_end: usize,
     /// Bytes that may still be scanned twice.
     budget: usize,
     /// `skip_directives(from)` = `to` for every directive in `from..to`.
@@ -289,6 +293,8 @@ pub fn analyze(text: &[u8], cpp: bool, chunk_size: usize) -> Dialect {
         conds: Vec::new(),
         last_boundary: 0,
         knr: None,
+        inline_asm: Vec::new(),
+        label_end: 0,
         alt_heads: Vec::new(),
         attributes: Vec::new(),
         budget: text.len().saturating_mul(4),
@@ -299,7 +305,7 @@ pub fn analyze(text: &[u8], cpp: bool, chunk_size: usize) -> Dialect {
 }
 
 /// End of a preprocessor line: honours continuations and comments.
-fn directive_end(t: &[u8], mut i: usize) -> usize {
+pub(crate) fn directive_end(t: &[u8], mut i: usize) -> usize {
     let n = t.len();
     while i < n {
         match t[i] {
@@ -328,7 +334,7 @@ fn directive_end(t: &[u8], mut i: usize) -> usize {
 }
 
 /// `i` at `/*`: the offset after `*/`.
-fn skip_comment(t: &[u8], i: usize) -> usize {
+pub(crate) fn skip_comment(t: &[u8], i: usize) -> usize {
     match memchr::memmem::find(&t[i + 2..], b"*/") {
         Some(p) => i + 2 + p + 2,
         None => t.len(),
@@ -336,7 +342,7 @@ fn skip_comment(t: &[u8], i: usize) -> usize {
 }
 
 /// `i` at `//`: the line break that ends the comment.
-fn skip_line_comment(t: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_line_comment(t: &[u8], mut i: usize) -> usize {
     while let Some(p) = memchr::memchr2(b'\n', b'\r', &t[i..]) {
         let e = i + p;
         let mut k = e;
@@ -355,7 +361,7 @@ fn skip_line_comment(t: &[u8], mut i: usize) -> usize {
     t.len()
 }
 
-fn ident_end(t: &[u8], mut i: usize) -> usize {
+pub(crate) fn ident_end(t: &[u8], mut i: usize) -> usize {
     while i < t.len() && is_ident_char(t[i]) {
         i += 1;
     }
@@ -363,7 +369,7 @@ fn ident_end(t: &[u8], mut i: usize) -> usize {
 }
 
 /// Name of the directive whose `#` is at `i`, and the offset after it.
-fn directive_name(t: &[u8], i: usize) -> (&[u8], usize) {
+pub(crate) fn directive_name(t: &[u8], i: usize) -> (&[u8], usize) {
     let mut j = i + 1;
     while j < t.len() && matches!(t[j], b' ' | b'\t') {
         j += 1;
@@ -575,6 +581,10 @@ impl<'a> Pass<'a> {
             return;
         }
         let cls = classify(w);
+        if w == b"__ASM" {
+            // CMSIS. The parser knows the operands of `asm` only.
+            self.out.edits.push(Edit::Put(s, b"asm  "));
+        }
         if self.ctx() == Ctx::Enum && self.stmt.is_empty() {
             // Enumerators are analyzed at `,`.
         } else if matches!(self.ctx(), Ctx::Code | Ctx::Function) {
@@ -768,6 +778,9 @@ impl<'a> Pass<'a> {
                 && !self.skip
                 && self.is_label() =>
             {
+                if self.stmt[0].k == K::Id(Cls::Plain) {
+                    self.label_end = i + 1;
+                }
                 self.stmt.clear();
             }
             b'=' if !self.skip => {
@@ -910,6 +923,9 @@ impl<'a> Pass<'a> {
             if name.is_none() && !self.cpp {
                 self.header_without_type();
             }
+            is_asm |= name
+                .as_ref()
+                .is_some_and(|n| self.inline_asm.contains(&&self.t[n.clone()]));
             let f = name.map(|n| self.function(n, start));
             let ctx = if is_asm { Ctx::Asm } else { Ctx::Function };
             return self.enter(ctx, i, false, f);
@@ -1176,6 +1192,16 @@ impl<'a> Pass<'a> {
         self.stmt.clear();
         self.skip = false;
         self.nest = 0;
+    }
+
+    /// `#pragma inline_asm f, (g(size=4))`: the bodies are assembler text.
+    fn pragma(&mut self, line: Range<usize>) {
+        let mut words = self.t[line]
+            .split(|&b| !is_ident_char(b))
+            .filter(|w| w.first().is_some_and(|&b| is_ident_start(b)));
+        if words.next() == Some(b"inline_asm") {
+            self.inline_asm.extend(words.filter(|w| *w != b"size"));
+        }
     }
 
     /// Only bare macros, each with arguments or on its own line.
@@ -2043,6 +2069,9 @@ impl<'a> Pass<'a> {
             || self.extra > 0;
         match kind {
             Dir::Other => {
+                if name == b"pragma" {
+                    self.pragma(after..end);
+                }
                 if inside || self.ctx() == Ctx::Enum {
                     self.blank(i..end);
                 }
@@ -2113,7 +2142,10 @@ impl<'a> Pass<'a> {
                 let Some(c) = self.conds.pop() else {
                     return end;
                 };
+                // `label:` needs a statement, which comes after the line.
+                let label = self.label_end > c.line.end && skip_ws(t, self.label_end) == i;
                 let same = !inside
+                    && !label
                     && c.depth == self.stack.len()
                     && c.id == self.stack.last().map_or(0, |f| f.id);
                 if self.chunk > 0 || c.split {
@@ -2284,6 +2316,8 @@ impl<'a> Pass<'a> {
             knr: None,
             alt_heads: Vec::new(),
             attributes: Vec::new(),
+            inline_asm: Vec::new(),
+            label_end: 0,
             budget: 0,
             code_after: 0..0,
         };

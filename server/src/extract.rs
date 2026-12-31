@@ -2,10 +2,12 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
+use crate::compact::{self, Compact};
 use crate::dialect::{self, FnHead};
 use crate::hash::BuildIdHasher;
 use crate::lexer::{self, KeywordSet, MacroDef};
@@ -16,6 +18,8 @@ use crate::text::LineIndex;
 pub const CHUNK_THRESHOLD: usize = 2 * 1024 * 1024;
 /// Target chunk size for huge files.
 pub const CHUNK_SIZE: usize = 512 * 1024;
+/// The same for open documents, where requests parse one chunk again.
+pub const DOC_CHUNK_SIZE: usize = 16 * 1024;
 /// A single tree-sitter parse may not take longer than this.
 const PARSE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEPTH: usize = 256;
@@ -213,16 +217,17 @@ pub struct Prepared {
 /// Make `buf` digestible for tree-sitter, in place: no byte moves, only
 /// ASCII characters other than line breaks are overwritten. `on_ident` gets
 /// the hash of every identifier and `on_macros` every `#define`, both of the
-/// original text.
+/// original text. `chunk_size`: distance of the boundaries in huge files.
 pub fn prepare(
     buf: &mut [u8],
     lang: Lang,
     opts: &ExtractOptions,
+    chunk_size: usize,
     mut on_ident: impl FnMut(u64),
     on_macros: impl FnOnce(&[u8], &[MacroDef]),
 ) -> Prepared {
     let chunk_size = if buf.len() > CHUNK_THRESHOLD {
-        CHUNK_SIZE
+        chunk_size
     } else {
         0
     };
@@ -274,6 +279,11 @@ pub fn extract_with(
         buf,
         lang,
         opts,
+        if keep_tree {
+            DOC_CHUNK_SIZE
+        } else {
+            CHUNK_SIZE
+        },
         |h| {
             if want_bloom {
                 ids.insert(h);
@@ -296,11 +306,18 @@ pub fn extract_with(
         }
         let e = starts.get(k + 1).copied().unwrap_or(buf.len());
         let chunk = &buf[s..e];
+        let short = (!keep_tree).then(|| {
+            let first = scan.functions.partition_point(|f| f.end <= s);
+            let functions = (lang != Lang::Cpp).then(|| &scan.functions[first..]);
+            compact::compact(chunk, functions, s)
+        });
+        let chunk = short.as_ref().map_or(chunk, |c| &c.text);
         match parsers.parse(chunk, lang, opts, cancel) {
             Some((tree, cpp)) => {
                 let mut w = Walker {
                     src: chunk,
                     base: s,
+                    short: short.as_ref(),
                     full: buf,
                     li: &li,
                     out: &mut out,
@@ -332,29 +349,27 @@ pub fn extract_with(
 }
 
 /// First byte of the type hint of a macro whose value is (a member of) its
-/// k-th argument: `#0.state`. No identifier starts with it.
+/// k-th argument: `#0`. No identifier starts with it.
 pub const PARAM_HINT: u8 = b'#';
 
 fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[MacroDef]) {
     let mut chain = Vec::new();
     for m in macros {
         let name = out.strings.intern(&raw[m.name.clone()]);
-        let ty = match &m.ty {
-            Some(r) => {
-                chain.clear();
-                match m.param {
-                    // The argument decides (`resolve::Resolver::call_types`).
-                    Some(k) => chain.extend([PARAM_HINT, b'0' + k]),
-                    None => chain.extend_from_slice(&raw[r.clone()]),
-                }
-                for f in &m.fields {
-                    chain.push(b'.');
-                    chain.extend_from_slice(&raw[f.clone()]);
-                }
-                out.strings.intern(&chain)
-            }
-            None => 0,
+        let ty = match (&m.ty, m.param) {
+            // The argument decides (`resolve::Resolver::call_types`).
+            (Some(_), Some(k)) => out.strings.intern(&[PARAM_HINT, b'0' + k]),
+            (Some(r), None) => out.strings.intern(&raw[r.clone()]),
+            (None, _) => 0,
         };
+        // The members in the place of the container: together with the type
+        // they would be one more string for every register macro.
+        chain.clear();
+        for f in &m.fields {
+            chain.push(b'.');
+            chain.extend_from_slice(&raw[f.clone()]);
+        }
+        let members = out.strings.intern(&chain);
         let (line, col) = li.position(raw, m.name.start);
         out.syms.push(RawSym {
             name,
@@ -366,7 +381,7 @@ fn add_macros(out: &mut FileSymbols, raw: &[u8], li: &LineIndex, macros: &[Macro
             def: true,
             line,
             col,
-            container: 0,
+            container: members,
             ty,
             start: m.name.start as u32,
             full_start: li.line_start(line as usize) as u32,
@@ -420,6 +435,8 @@ fn add_lost_functions(out: &mut FileSymbols, buf: &[u8], li: &LineIndex, heads: 
 struct Walker<'a> {
     src: &'a [u8],
     base: usize,
+    /// `src` is the short form of the text at `base`.
+    short: Option<&'a Compact>,
     full: &'a [u8],
     li: &'a LineIndex,
     out: &'a mut FileSymbols,
@@ -432,6 +449,40 @@ struct Walker<'a> {
 
 fn named_children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
     (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+}
+
+/// The same for nodes with very many children.
+fn all_named_children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+    n.named_children(&mut n.walk()).collect()
+}
+
+/// What a node in a function body means for the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InBody {
+    #[default]
+    Other,
+    Declaration,
+    Type,
+    Call,
+}
+
+/// `InBody` for every kind id of the grammar of `node` (comparing the names
+/// at every node is slow).
+fn kinds_in_bodies(node: Node, cpp: bool) -> &'static [InBody] {
+    static KINDS: [OnceLock<Vec<InBody>>; 2] = [OnceLock::new(), OnceLock::new()];
+    KINDS[cpp as usize].get_or_init(|| {
+        let grammar = node.language();
+        (0..grammar.node_kind_count())
+            .map(|id| match grammar.node_kind_for_id(id as u16) {
+                Some("type_definition" | "declaration") => InBody::Declaration,
+                Some(
+                    "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier",
+                ) => InBody::Type,
+                Some("call_expression") => InBody::Call,
+                _ => InBody::Other,
+            })
+            .collect()
+    })
 }
 
 /// The call that a statement (or what is left of it) consists of.
@@ -528,7 +579,9 @@ impl<'a> Walker<'a> {
             return 0;
         }
         let name_id = self.intern(text);
-        let start = self.base + name.start_byte();
+        let origin = |at: usize| self.base + self.short.map_or(at, |c| c.origin(at));
+        let origin_end = |at: usize| self.base + self.short.map_or(at, |c| c.origin_end(at));
+        let start = origin(name.start_byte());
         let (line, col) = self.li.position(self.full, start);
         self.out.syms.push(RawSym {
             name: name_id,
@@ -539,8 +592,8 @@ impl<'a> Walker<'a> {
             container,
             ty,
             start: start as u32,
-            full_start: (self.base + full_start) as u32,
-            full_end: (self.base + full_end) as u32,
+            full_start: origin(full_start) as u32,
+            full_end: origin_end(full_end) as u32,
             local: self.local,
         });
         name_id
@@ -571,7 +624,7 @@ impl<'a> Walker<'a> {
         if depth > MAX_DEPTH {
             return;
         }
-        let kids: Vec<Node> = named_children(node).collect();
+        let kids = all_named_children(node);
         for (i, child) in kids.iter().copied().enumerate() {
             match child.kind() {
                 "function_definition" => {
@@ -668,21 +721,21 @@ impl<'a> Walker<'a> {
         if caller == 0 {
             return;
         }
+        let kinds = kinds_in_bodies(body, self.cpp);
         let mut seen: Vec<(u32, u8)> = Vec::new();
         let mut cur = body.walk();
         let mut steps = 0usize;
         'walk: loop {
             let n = cur.node();
             steps += 1;
-            let types = match n.kind() {
-                "type_definition" | "declaration" => true,
+            let what = kinds.get(n.kind_id() as usize).copied().unwrap_or_default();
+            let types = match what {
+                InBody::Declaration => true,
                 // `enum { A, B };` without a declarator.
-                "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
-                    n.parent().is_some_and(|p| {
-                        matches!(p.kind(), "compound_statement" | "case_statement")
-                            || p.kind().starts_with("preproc_")
-                    })
-                }
+                InBody::Type => n.parent().is_some_and(|p| {
+                    matches!(p.kind(), "compound_statement" | "case_statement")
+                        || p.kind().starts_with("preproc_")
+                }),
                 _ => false,
             };
             if types && self.nest < MAX_NEST {
@@ -691,7 +744,7 @@ impl<'a> Walker<'a> {
                 self.local_types(n);
                 self.local = false;
                 self.nest -= 1;
-            } else if n.kind() == "call_expression" {
+            } else if what == InBody::Call {
                 if let Some(f) = n.child_by_field_name("function") {
                     if f.kind() == "identifier" {
                         let callee = self.intern(self.text(f));

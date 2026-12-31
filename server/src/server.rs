@@ -675,13 +675,7 @@ impl Server {
         let offset = doc.offset(pos);
         let word = crate::text::word_at(text.as_bytes(), offset)?;
         let name = text.as_bytes()[word.clone()].to_vec();
-        if features::is_keyword(&name)
-            || !features::is_code_identifier(
-                text.as_bytes(),
-                word.start,
-                &self.shared.opts.keywords,
-            )
-        {
+        if features::is_keyword(&name) {
             return None;
         }
         let open = self
@@ -693,7 +687,7 @@ impl Server {
             .collect();
         Some(FallbackJob {
             name,
-            current: Some((doc.uri.clone(), text)),
+            current: (doc.uri.clone(), text, word.start),
             current_key: doc.key.clone(),
             current_dir: doc.path.as_deref().and_then(Path::parent).map(path_key),
             open,

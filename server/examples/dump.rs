@@ -3,11 +3,13 @@
 //! path, kind, definition (1/0), name, container, type, line, column (1-based).
 //! Arguments are extra keywords. Used by `scripts/accuracy.py`.
 //! With `--text` as the only argument: the text as the parser gets it, with
-//! `--tree`: the syntax tree of that text.
+//! `--tree`: the syntax tree of that text, with `--check`: the symbols that
+//! differ between the whole text (`-`) and its short form (`+`, see
+//! `compact`).
 use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 
-use c_nav_lite::extract::{extract, lang_for_path, ExtractOptions, Parsers};
+use c_nav_lite::extract::{extract_with, lang_for_path, ExtractOptions, FileSymbols, Parsers};
 use c_nav_lite::lexer::KeywordSet;
 use c_nav_lite::text::lossy;
 
@@ -20,6 +22,24 @@ fn show(n: tree_sitter::Node, depth: usize, text: &[u8]) {
             show(c, depth + 2, text);
         }
     }
+}
+
+fn lines(s: &FileSymbols) -> Vec<String> {
+    s.syms
+        .iter()
+        .map(|x| {
+            format!(
+                "{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
+                x.kind,
+                x.def as u8,
+                lossy(s.name(x)),
+                lossy(s.strings.resolve(x.container)),
+                lossy(s.strings.resolve(x.ty)),
+                x.line + 1,
+                x.col + 1
+            )
+        })
+        .collect()
 }
 
 fn main() {
@@ -35,14 +55,19 @@ fn main() {
         let Ok(mut buf) = std::fs::read(&path) else {
             continue;
         };
-        let e = extract(
-            &mut buf,
-            lang_for_path(&path),
-            &mut parsers,
-            &opts,
-            &AtomicBool::new(false),
-            false,
-        );
+        let raw = buf.clone();
+        let mut run = |buf: &mut [u8], whole| {
+            extract_with(
+                buf,
+                lang_for_path(&path),
+                &mut parsers,
+                &opts,
+                &AtomicBool::new(false),
+                false,
+                whole,
+            )
+        };
+        let e = run(&mut buf, false);
         if text_only {
             let _ = out.write_all(&buf);
             continue;
@@ -52,19 +77,20 @@ fn main() {
             show(tree.unwrap().0.root_node(), 0, &buf);
             continue;
         }
-        let s = &e.symbols;
-        for x in &s.syms {
-            let _ = writeln!(
-                out,
-                "{path}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
-                x.kind,
-                x.def as u8,
-                lossy(s.name(x)),
-                lossy(s.strings.resolve(x.container)),
-                lossy(s.strings.resolve(x.ty)),
-                x.line + 1,
-                x.col + 1
-            );
+        let mut found = lines(&e.symbols);
+        if extra != ["--check"] {
+            for l in found {
+                let _ = writeln!(out, "{path}\t{l}");
+            }
+            continue;
+        }
+        let mut whole = lines(&run(&mut raw.clone(), true).symbols);
+        found.sort_unstable();
+        whole.sort_unstable();
+        for (sign, a, b) in [('-', &whole, &found), ('+', &found, &whole)] {
+            for l in a.iter().filter(|l| b.binary_search(l).is_err()) {
+                let _ = writeln!(out, "{sign} {path}\t{l}");
+            }
         }
     }
 }

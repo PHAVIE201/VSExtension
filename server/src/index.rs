@@ -16,17 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::extract::FileSymbols;
-use crate::symbols::{Bloom, Interner, SymKind};
+use crate::symbols::{Bloom, Interner, SymKind, ID_BITS};
 
 pub const NONE: u32 = u32::MAX;
 
-/// Interned ids (name, container, type) use 26 bits: up to 67M distinct
-/// strings. The 6 spare bits of each of the three id words hold 18 bits of
-/// column.
-const ID_BITS: u32 = 26;
+// Interned ids (name, container, type) use 26 bits: up to 67M distinct
+// strings. The 6 spare bits of each of the three id words hold 18 bits of
+// column.
 const ID_MASK: u32 = (1 << ID_BITS) - 1;
-/// Number of distinct strings the index can hold.
-pub const MAX_NAMES: usize = 1 << ID_BITS;
 const LINE_BITS: u32 = 27;
 const LINE_MAX: u32 = (1 << LINE_BITS) - 1;
 const COL_MAX: u32 = (1 << 18) - 1;
@@ -410,14 +407,12 @@ impl Index {
             let slot = map.get_mut(l as usize)?;
             if *slot == NONE {
                 let text = local.resolve(l);
-                *slot = match names.get(text) {
-                    Some(id) => id,
-                    None if names.len() < MAX_NAMES => names.intern(text),
-                    None => {
-                        full = true;
-                        return None;
-                    }
-                };
+                let id = names.intern(text);
+                if id == 0 && !text.is_empty() {
+                    full = true;
+                    return None;
+                }
+                *slot = id;
             }
             Some(*slot)
         };
