@@ -1,6 +1,7 @@
 //! Server configuration, received from the client in `initializationOptions`.
 
 use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
 use crate::hash::Checksum;
 
@@ -57,6 +58,8 @@ pub struct Config {
     pub references: RefConfig,
     pub workspace_symbol: WsConfig,
     pub deprioritize_folders: Vec<String>,
+    /// Globs: matching files come first in all results.
+    pub prefer_paths: Vec<String>,
     pub log_level: String,
     pub cpp_parser: bool,
     pub extra_keywords: Vec<String>,
@@ -97,6 +100,7 @@ impl Default for Config {
             references: RefConfig::default(),
             workspace_symbol: WsConfig::default(),
             deprioritize_folders: DEFAULT_DEPRIORITIZE.iter().map(|s| s.to_string()).collect(),
+            prefer_paths: Vec::new(),
             log_level: "error".into(),
             cpp_parser: true,
             extra_keywords: Vec::new(),
@@ -112,14 +116,49 @@ impl Default for Config {
     }
 }
 
+/// `v` if the configuration made by `wrap` can be read; of a list, the
+/// entries that are strings.
+fn valid(v: &Value, wrap: &dyn Fn(&Value) -> Value) -> Option<Value> {
+    let read = |v: &Value| serde_json::from_value::<Config>(wrap(v));
+    let e = match read(v) {
+        Ok(_) => return Some(v.clone()),
+        Err(e) => e,
+    };
+    crate::log_error!("invalid setting ignored: {}: {e}", wrap(&Value::Null));
+    let strings: Vec<&Value> = v.as_array()?.iter().filter(|x| x.is_string()).collect();
+    let strings = json!(strings);
+    read(&strings).ok().map(|_| strings)
+}
+
 impl Config {
-    /// Parse from JSON (unknown/invalid values fall back to defaults).
+    /// Parse from JSON. Unknown settings are ignored; an invalid value falls
+    /// back to its default and leaves the other settings alone.
     pub fn from_json(v: Option<serde_json::Value>) -> Config {
         let mut c = match v {
-            Some(v) if !v.is_null() => serde_json::from_value::<Config>(v).unwrap_or_else(|e| {
-                crate::log_error!("invalid initializationOptions ({e}); using defaults");
-                Config::default()
-            }),
+            Some(Value::Object(all)) => {
+                let mut good = Map::new();
+                for (k, v) in all {
+                    match v {
+                        Value::Object(group) => {
+                            let group = group
+                                .into_iter()
+                                .filter_map(|(k2, v)| {
+                                    let v =
+                                        valid(&v, &|v| json!({ k.as_str(): { k2.as_str(): v } }))?;
+                                    Some((k2, v))
+                                })
+                                .collect();
+                            good.insert(k, Value::Object(group));
+                        }
+                        v => {
+                            if let Some(v) = valid(&v, &|v| json!({ k.as_str(): v })) {
+                                good.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                serde_json::from_value(Value::Object(good)).unwrap_or_default()
+            }
             _ => Config::default(),
         };
         c.sanitize();
@@ -161,6 +200,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
         self.exclude.retain(|g| !g.trim().is_empty());
+        self.prefer_paths.retain(|g| !g.trim().is_empty());
         self.extra_keywords.retain(|k| !k.trim().is_empty());
         let mut macros: Vec<String> = self
             .definition_macros
@@ -183,7 +223,7 @@ impl Config {
     }
 
     /// Everything that influences the index content; a different value
-    /// invalidates the cache.
+    /// invalidates the cache. (`preferPaths` only influences the order.)
     pub fn fingerprint(&self) -> u64 {
         let mut c = Checksum::default();
         let mut put = |s: &str| {
@@ -224,6 +264,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_invalid_value_does_not_reset_the_others() {
+        let c = Config::from_json(Some(json!({
+            "exclude": ["**/gen/**", 5],
+            "threads": "many",
+            "maxFileSizeMB": 8,
+            "references": { "enable": false, "maxResults": -1 },
+            "hover": true,
+            "extraKeywords": ["X_API"],
+            "logLevel": null,
+            "unknown": { "a": 1 },
+        })));
+        let d = Config::from_json(None);
+        assert_eq!(c.exclude, ["**/gen/**"]);
+        assert_eq!(c.threads, d.threads);
+        assert_eq!(c.max_file_size_mb, 8.0);
+        assert!(!c.references.enable);
+        assert_eq!(c.references.max_results, d.references.max_results);
+        assert!(c.hover.enable);
+        assert_eq!(c.extra_keywords, ["X_API"]);
+        assert_eq!(c.log_level, d.log_level);
+    }
 
     #[test]
     fn parses_client_options() {

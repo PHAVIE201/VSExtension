@@ -3,14 +3,13 @@
 //! calls `f(...)`; calls through pointers or struct fields are not recorded.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Position, Range,
     SymbolKind, Uri,
 };
 
-use crate::docs::Analysis;
+use crate::docs::LiveDoc;
 use crate::index::{FileRec, Index};
 use crate::resolve::make_uri;
 use crate::symbols::SymKind;
@@ -21,14 +20,6 @@ use crate::uri::path_to_uri;
 pub const MAX_ITEMS: usize = 200;
 /// Most call ranges listed per item.
 const MAX_RANGES: usize = 64;
-
-/// An open document with an up-to-date analysis: its symbols replace the
-/// index entries of that file.
-pub struct LiveDoc {
-    pub key: Option<String>,
-    pub uri: String,
-    pub analysis: Arc<Analysis>,
-}
 
 fn range(line: u32, col: u32, len: u32) -> Range {
     Range::new(Position::new(line, col), Position::new(line, col + len))
@@ -127,14 +118,13 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
             }
         }
     };
-    let live_keys: Vec<&str> = live.iter().filter_map(|d| d.key.as_deref()).collect();
     for i in ix.lookup(nb) {
         let Some(s) = ix.syms.get(i) else { continue };
         if s.kind() != SymKind::Call {
             continue;
         }
         let Some(f) = ix.file_of(i) else { continue };
-        if live_keys.contains(&f.key.as_str()) {
+        if live.iter().any(|d| d.is(f)) {
             continue;
         }
         if groups.len() >= MAX_ITEMS * 4 {
@@ -160,14 +150,13 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
         let Some(id) = fs.strings.get(nb) else {
             continue;
         };
-        let key = d.key.clone().unwrap_or_else(|| d.uri.clone());
         for s in fs
             .syms
             .iter()
             .filter(|s| s.kind == SymKind::Call && s.name == id)
         {
             let caller = fs.strings.resolve(s.container);
-            let g = find(&mut groups, &key, caller);
+            let g = find(&mut groups, &d.key, caller);
             let gr = &mut groups[g];
             if gr.uri.is_none() {
                 gr.uri = make_uri(&d.uri);
@@ -204,23 +193,20 @@ pub fn incoming(ix: &Index, live: &[LiveDoc], name: &str) -> Vec<CallHierarchyIn
         .collect()
 }
 
-/// Sort key of a call target: (declaration only, other file, other
-/// directory, test folder); lower is better.
-type Rank = (bool, bool, bool, bool);
+/// Sort key of a call target: (declaration only, other file, rank of the
+/// file); lower is better.
+type Rank = (bool, bool, (bool, bool, bool));
 
-/// Functions called by `name` defined in the file `key` (or open document
-/// `uri`).
-pub fn outgoing(
-    ix: &Index,
-    live: &[LiveDoc],
-    uri: &str,
-    key: Option<&str>,
-    name: &str,
-) -> Vec<CallHierarchyOutgoingCall> {
+/// A called function and where it is called.
+pub type Callee = (Vec<u8>, Vec<Range>);
+
+/// Functions called by `name`, defined in the open document `doc` or the
+/// indexed file `key`, in order of the first call.
+pub fn callees(ix: &Index, doc: Option<&LiveDoc>, key: Option<&str>, name: &str) -> Vec<Callee> {
     let nb = name.as_bytes();
-    // (callee, ranges) in order of first call.
-    let mut calls: Vec<(Vec<u8>, Vec<Range>)> = Vec::new();
-    let mut add = |callee: &[u8], r: Range| {
+    let mut calls: Vec<Callee> = Vec::new();
+    let mut add = |callee: &[u8], line: u32, col: u32| {
+        let r = range(line, col, utf16_len(callee) as u32);
         match calls.iter_mut().find(|c| c.0 == callee) {
             Some(c) => {
                 if c.1.len() < MAX_RANGES {
@@ -230,78 +216,89 @@ pub fn outgoing(
             None => calls.push((callee.to_vec(), vec![r])),
         };
     };
-    let doc = live
-        .iter()
-        .find(|d| d.uri == uri || (key.is_some() && d.key.as_deref() == key));
-    let mut dir = None;
-    match doc.and_then(|d| d.analysis.symbols.as_ref()) {
-        Some(fs) => {
-            if let Some(id) = fs.strings.get(nb) {
-                for s in fs
-                    .syms
-                    .iter()
-                    .filter(|s| s.kind == SymKind::Call && s.container == id)
-                {
-                    let callee = fs.name(s);
-                    add(callee, range(s.line, s.col, utf16_len(callee) as u32));
+    if let Some(fs) = doc.and_then(|d| d.analysis.symbols.as_ref()) {
+        if let Some(id) = fs.strings.get(nb) {
+            for s in fs.syms.iter() {
+                if s.kind == SymKind::Call && s.container == id {
+                    add(fs.name(s), s.line, s.col);
                 }
             }
         }
-        None => {
-            let Some(f) = key.and_then(|k| ix.file_id(k)).and_then(|id| ix.file(id)) else {
-                return Vec::new();
-            };
-            dir = Some(f.dir);
-            let Some(cid) = ix.names.get(nb) else {
-                return Vec::new();
-            };
-            for s in ix.syms.range(f.sym_start, f.sym_len) {
-                if s.kind() == SymKind::Call && s.container() == cid {
-                    let callee = ix.name_str(s.name());
-                    add(callee, range(s.line(), s.col(), utf16_len(callee) as u32));
-                }
+    } else if let (Some(f), Some(id)) =
+        (key.and_then(|k| ix.file(ix.file_id(k)?)), ix.names.get(nb))
+    {
+        for s in ix.syms.range(f.sym_start, f.sym_len) {
+            if s.kind() == SymKind::Call && s.container() == id {
+                add(ix.name_str(s.name()), s.line(), s.col());
             }
         }
     }
-    if dir.is_none() {
-        dir = key
-            .and_then(|k| ix.file_id(k))
-            .and_then(|id| ix.file(id))
-            .map(|f| f.dir);
-    }
+    calls
+}
+
+/// The best function for every callee: definition, same file (`key`), same
+/// directory, not in a test folder. Calls of function pointers, macros or
+/// code outside the workspace have none and are left out.
+pub fn outgoing(
+    ix: &Index,
+    live: &[LiveDoc],
+    key: Option<&str>,
+    callees: Vec<Callee>,
+) -> Vec<CallHierarchyOutgoingCall> {
+    let dir = key.and_then(|k| ix.file(ix.file_id(k)?)).map(|f| f.dir);
     let mut out = Vec::new();
-    for (callee, ranges) in calls {
-        // Best function with that name: definition, same file, same
-        // directory, not in a test folder.
-        let mut best: Option<(Rank, &FileRec, u32, u32)> = None;
+    for (callee, ranges) in callees {
+        // (rank, path, line), column, uri
+        type Best = ((Rank, String, u32), u32, Option<Uri>);
+        let mut best: Option<Best> = None;
+        let mut consider = |f: Option<&FileRec>, d: Option<&LiveDoc>, def: bool, l: u32, c: u32| {
+            let (path, fkey) = match (f, d) {
+                (Some(f), _) => (f.path.as_str(), f.key.as_str()),
+                (None, Some(d)) => (d.uri.as_str(), d.key.as_str()),
+                (None, None) => return,
+            };
+            let rank = (
+                !def,
+                key != Some(fkey),
+                f.map_or((true, true, false), |f| f.rank(dir)),
+            );
+            let order = (rank, path.to_string(), l);
+            if best.as_ref().is_some_and(|b| b.0 <= order) {
+                return;
+            }
+            let uri = match (d, f) {
+                (Some(d), _) => make_uri(&d.uri),
+                (None, Some(f)) => file_uri(f),
+                (None, None) => None,
+            };
+            best = Some((order, c, uri));
+        };
         for i in ix.lookup(&callee) {
             let Some(s) = ix.syms.get(i) else { continue };
-            if s.kind() != SymKind::Function {
-                continue;
-            }
             let Some(f) = ix.file_of(i) else { continue };
-            let rank = (
-                !s.def(),
-                key != Some(f.key.as_str()),
-                Some(f.dir) != dir,
-                f.deprioritized,
-            );
-            let better = match &best {
-                None => true,
-                Some((r, bf, bl, _)) => (rank, &f.path, s.line()) < (*r, &bf.path, *bl),
-            };
-            if better {
-                best = Some((rank, f, s.line(), s.col()));
+            if s.kind() == SymKind::Function && !live.iter().any(|d| d.is(f)) {
+                consider(Some(f), None, s.def(), s.line(), s.col());
             }
         }
-        // Calls of function pointers, macros or code outside the
-        // workspace: nothing to show.
-        let Some((_, f, line, col)) = best else {
+        for d in live {
+            let Some(fs) = &d.analysis.symbols else {
+                continue;
+            };
+            let Some(id) = fs.strings.get(&callee) else {
+                continue;
+            };
+            let f = ix.file_id(&d.key).and_then(|i| ix.file(i));
+            for s in fs.syms.iter() {
+                if s.kind == SymKind::Function && s.name == id {
+                    consider(f, Some(d), s.def, s.line, s.col);
+                }
+            }
+        }
+        let Some(((_, path, line), col, Some(uri))) = best else {
             continue;
         };
-        let Some(u) = file_uri(f) else { continue };
         out.push(CallHierarchyOutgoingCall {
-            to: item(&callee, u, line, col, file_name(&f.path)),
+            to: item(&callee, uri, line, col, file_name(&path)),
             from_ranges: ranges,
         });
         if out.len() >= MAX_ITEMS {

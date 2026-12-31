@@ -29,49 +29,124 @@ use serde_json::Value;
 
 use crate::calls;
 use crate::config::Config;
-use crate::docs::Docs;
+use crate::docs::{Analysis, Docs, LiveDoc};
 use crate::extract::Parsers;
 use crate::features::{self, FallbackJob, RefJob};
 use crate::hover;
 use crate::indexer::{Cmd, Indexer, Shared};
-use crate::resolve::{self, Mode};
-use crate::scan::Root;
+use crate::resolve::{self, Member, Mode};
+use crate::scan::{self, Root};
 use crate::symbols::SymKind;
 use crate::uri::{path_key, uri_to_path};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
-/// Slow requests (references, workspace symbols) run on this thread so the
-/// main loop stays responsive.
+type Job = Box<dyn FnOnce(&AtomicBool) -> Value + Send>;
+
+/// Cancellation state shared by the main loop and a worker.
+#[derive(Default)]
+struct Cancel {
+    /// Requests to skip, reported by `$/cancelRequest`.
+    ids: Vec<RequestId>,
+    /// The request being worked on and its flag.
+    running: Option<(RequestId, Arc<AtomicBool>)>,
+    stopping: bool,
+}
+
+/// Requests that search the index or read files run on a thread of their own
+/// so the main loop stays responsive. Every request gets exactly one answer,
+/// also when it is cancelled or fails.
 struct Worker {
-    tx: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    tx: Option<Sender<(RequestId, Job)>>,
     handle: Option<JoinHandle<()>>,
+    cancel: Arc<Mutex<Cancel>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Worker {
-    fn new() -> Worker {
-        let (tx, rx) = crossbeam_channel::unbounded::<Box<dyn FnOnce() + Send>>();
+    fn new(name: &str, out: Sender<Message>) -> Worker {
+        let (tx, rx) = crossbeam_channel::unbounded::<(RequestId, Job)>();
+        let cancel = Arc::new(Mutex::new(Cancel::default()));
+        let shared = cancel.clone();
         let handle = std::thread::Builder::new()
-            .name("requests".into())
+            .name(name.into())
             .spawn(move || {
-                for job in rx {
-                    if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                        crate::log_error!("request worker: internal error (recovered)");
+                for (id, job) in rx {
+                    let flag = {
+                        let mut c = lock(&shared);
+                        let skip = c.stopping || c.ids.contains(&id);
+                        let flag = Arc::new(AtomicBool::new(skip));
+                        c.running = Some((id.clone(), flag.clone()));
+                        flag
+                    };
+                    let result = if flag.load(Ordering::Relaxed) {
+                        Ok(Value::Null)
+                    } else {
+                        catch_unwind(AssertUnwindSafe(|| job(&flag)))
+                    };
+                    {
+                        let mut c = lock(&shared);
+                        c.running = None;
+                        c.ids.retain(|x| *x != id);
                     }
+                    let answer = match result {
+                        _ if flag.load(Ordering::Relaxed) => {
+                            let code = ErrorCode::RequestCanceled as i32;
+                            Response::new_err(id, code, "cancelled".into())
+                        }
+                        Ok(v) => Response::new_ok(id, v),
+                        Err(_) => {
+                            crate::log_error!("request worker: internal error (recovered)");
+                            let code = ErrorCode::InternalError as i32;
+                            Response::new_err(id, code, "internal error".into())
+                        }
+                    };
+                    let _ = out.send(Message::Response(answer));
                 }
             })
             .ok();
         Worker {
-            tx: Some(tx),
+            tx: handle.is_some().then_some(tx),
             handle,
+            cancel,
         }
     }
 
-    fn run(&self, job: Box<dyn FnOnce() + Send>) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+    /// Queue a job; without a worker thread it runs right here.
+    fn run(&self, out: &Sender<Message>, id: RequestId, job: Job) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send((id, job));
+        } else {
+            let v = job(&AtomicBool::new(false));
+            let _ = out.send(Message::Response(Response::new_ok(id, v)));
+        }
+    }
+
+    fn cancel(&self, id: &RequestId) {
+        let mut c = lock(&self.cancel);
+        match &c.running {
+            Some((r, flag)) if r == id => flag.store(true, Ordering::Relaxed),
+            _ => {
+                // Most of these were answered long ago.
+                if c.ids.len() >= 256 {
+                    c.ids.drain(..128);
+                }
+                c.ids.push(id.clone());
+            }
+        }
     }
 
     fn stop(&mut self) {
+        {
+            let mut c = lock(&self.cancel);
+            c.stopping = true;
+            if let Some((_, flag)) = &c.running {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         self.tx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -79,16 +154,24 @@ impl Worker {
     }
 }
 
+fn to_value(v: impl serde::Serialize) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
 pub struct Server {
     conn_tx: Sender<Message>,
     shared: Arc<Shared>,
+    /// The workspace folders as of now (the indexer may still be busy with
+    /// an older set).
+    roots: Vec<Root>,
     docs: Docs,
     parsers: Parsers,
     indexer_tx: Sender<Cmd>,
     indexer: Option<JoinHandle<()>>,
-    worker: Worker,
-    cancelled: Arc<Mutex<Vec<RequestId>>>,
-    cancel_flag: Arc<AtomicBool>,
+    /// Slow searches: references, workspace symbols.
+    search: Worker,
+    /// Short ones that read files: hover, definition fallback.
+    quick: Worker,
     hover_cache: Arc<Mutex<hover::Cache>>,
 }
 
@@ -177,20 +260,20 @@ pub fn run(conn: Connection) -> Result<(), BoxErr> {
     });
     conn.initialize_finish(id, result)?;
 
-    let shared = Arc::new(Shared::new(cfg, roots));
+    let shared = Arc::new(Shared::new(cfg, roots.clone()));
     let (itx, irx) = crossbeam_channel::unbounded();
     let indexer = Indexer::new(shared.clone(), irx, conn.sender.clone()).spawn()?;
     let _ = itx.send(Cmd::Start);
     let mut server = Server {
         conn_tx: conn.sender.clone(),
         shared,
+        roots,
         docs: Docs::default(),
-        parsers: Parsers::new(),
+        parsers: Parsers::for_documents(),
         indexer_tx: itx,
         indexer: Some(indexer),
-        worker: Worker::new(),
-        cancelled: Arc::new(Mutex::new(Vec::new())),
-        cancel_flag: Arc::new(AtomicBool::new(false)),
+        search: Worker::new("search", conn.sender.clone()),
+        quick: Worker::new("quick", conn.sender.clone()),
         hover_cache: Arc::new(Mutex::new(hover::Cache::default())),
     };
     let r = server.main_loop(&conn);
@@ -201,12 +284,12 @@ pub fn run(conn: Connection) -> Result<(), BoxErr> {
 impl Server {
     fn stop(&mut self) {
         self.shared.request_stop();
-        self.cancel_flag.store(true, Ordering::SeqCst);
         let _ = self.indexer_tx.send(Cmd::Shutdown);
+        self.quick.stop();
+        self.search.stop();
         if let Some(h) = self.indexer.take() {
             let _ = h.join();
         }
-        self.worker.stop();
     }
 
     fn main_loop(&mut self, conn: &Connection) -> Result<(), BoxErr> {
@@ -280,14 +363,21 @@ impl Server {
                     .to_string();
                 let pos = p.text_document_position_params.position;
                 let t = std::time::Instant::now();
-                let res = self.goto(&uri, pos, mode);
+                let (res, member) = self.goto(&uri, pos, mode);
                 crate::log_debug!("{method}: {} result(s) in {:?}", res.len(), t.elapsed());
-                if res.is_empty() {
-                    if mode == Mode::Definition && self.shared.cfg.definition_fallback {
-                        if let Some(job) = self.fallback_job(&uri, pos) {
-                            return self.run_fallback(id, job);
+                if (res.is_empty() || matches!(member, Member::Missing(_)))
+                    && mode == Mode::Definition
+                    && self.shared.cfg.definition_fallback
+                {
+                    if let Some(mut job) = self.fallback_job(&uri, pos) {
+                        if let Member::Missing(types) = member {
+                            job.member = Some(types);
                         }
+                        job.others = res;
+                        return self.run_fallback(id, job);
                     }
+                }
+                if res.is_empty() {
                     self.respond(id, Value::Null);
                 } else {
                     self.respond(id, GotoDefinitionResponse::Array(res));
@@ -302,10 +392,7 @@ impl Server {
                 };
                 let uri = p.text_document.uri.as_str().to_string();
                 let key = self.docs.get(&uri).and_then(|d| d.key.clone());
-                let Some(an) = self
-                    .docs
-                    .analysis(&uri, &mut self.parsers, &self.shared.opts)
-                else {
+                let Some(an) = self.analysis(&uri) else {
                     return self.respond(id, Value::Null);
                 };
                 let ix = self.shared.read();
@@ -321,27 +408,18 @@ impl Server {
                     }
                 };
                 let shared = self.shared.clone();
-                let tx = self.conn_tx.clone();
-                let max = shared.cfg.workspace_symbol.max_results;
-                let cancelled = self.cancelled.clone();
-                let flag = self.cancel_flag.clone();
-                let rid = id.clone();
-                let ok = self.worker.run(Box::new(move || {
-                    if take_cancelled(&cancelled, &rid) {
-                        let _ = tx.send(cancelled_response(rid));
-                        return;
-                    }
-                    let ix = shared.read();
-                    let r = features::workspace_symbols(&ix, &p.query, max, &flag);
-                    drop(ix);
-                    let _ = tx.send(Message::Response(Response::new_ok(
-                        rid,
-                        WorkspaceSymbolResponse::Nested(r),
-                    )));
-                }));
-                if !ok {
-                    self.respond_err(id, ErrorCode::InternalError, "worker unavailable");
-                }
+                let live = self.live_docs(None, &[b""], false);
+                self.search.run(
+                    &self.conn_tx,
+                    id,
+                    Box::new(move |flag| {
+                        let max = shared.cfg.workspace_symbol.max_results;
+                        let ix = shared.read();
+                        let r = features::workspace_symbols(&ix, &live, &p.query, max, flag);
+                        drop(ix);
+                        to_value(WorkspaceSymbolResponse::Nested(r))
+                    }),
+                );
             }
             References::METHOD => {
                 if !self.shared.cfg.references.enable {
@@ -367,27 +445,19 @@ impl Server {
                     return self.respond(id, Value::Null);
                 };
                 let shared = self.shared.clone();
-                let tx = self.conn_tx.clone();
-                let cancelled = self.cancelled.clone();
-                let flag = self.cancel_flag.clone();
-                let rid = id.clone();
-                let ok = self.worker.run(Box::new(move || {
-                    if take_cancelled(&cancelled, &rid) {
-                        let _ = tx.send(cancelled_response(rid));
-                        return;
-                    }
-                    let r = features::references(
-                        job,
-                        &shared.index,
-                        &shared.opts.keywords,
-                        shared.cfg.max_file_size(),
-                        &flag,
-                    );
-                    let _ = tx.send(Message::Response(Response::new_ok(rid, r)));
-                }));
-                if !ok {
-                    self.respond_err(id, ErrorCode::InternalError, "worker unavailable");
-                }
+                self.search.run(
+                    &self.conn_tx,
+                    id,
+                    Box::new(move |flag| {
+                        to_value(features::references(
+                            job,
+                            &shared.index,
+                            &shared.opts.keywords,
+                            shared.cfg.max_file_size(),
+                            flag,
+                        ))
+                    }),
+                );
             }
             HoverRequest::METHOD => {
                 if !self.shared.cfg.hover.enable {
@@ -441,7 +511,7 @@ impl Server {
                         }
                     };
                 let name = calls::item_name(&p.item);
-                let live = self.docs.live_docs();
+                let live = self.live_docs(None, &[name.as_bytes()], true);
                 let ix = self.shared.read();
                 let r = calls::incoming(&ix, &live, &name);
                 drop(ix);
@@ -456,11 +526,25 @@ impl Server {
                         }
                     };
                 let name = calls::item_name(&p.item);
-                let uri = p.item.uri.as_str().to_string();
-                let key = uri_to_path(&uri).map(|p| path_key(&p));
-                let live = self.docs.live_docs();
+                let uri = p.item.uri.as_str();
+                let key = uri_to_path(uri).map(|p| path_key(&p));
+                // The document of the item itself, when open.
+                let doc = self
+                    .analysis(uri)
+                    .filter(|a| a.symbols.is_some())
+                    .map(|analysis| LiveDoc {
+                        key: key.clone().unwrap_or_default(),
+                        uri: uri.to_string(),
+                        analysis,
+                    });
                 let ix = self.shared.read();
-                let r = calls::outgoing(&ix, &live, &uri, key.as_deref(), &name);
+                let callees = calls::callees(&ix, doc.as_ref(), key.as_deref(), &name);
+                drop(ix);
+                let words: Vec<&[u8]> = callees.iter().map(|c| &c.0[..]).collect();
+                let mut live = self.live_docs(Some(uri), &words, true);
+                live.extend(doc);
+                let ix = self.shared.read();
+                let r = calls::outgoing(&ix, &live, key.as_deref(), callees);
                 drop(ix);
                 self.respond(id, r);
             }
@@ -512,44 +596,70 @@ impl Server {
         uri: &str,
         pos: lsp_types::Position,
         mode: Mode,
-    ) -> Vec<lsp_types::Location> {
-        let Some(an) = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)
-        else {
-            return Vec::new();
+    ) -> (Vec<lsp_types::Location>, Member) {
+        let none = (Vec::new(), Member::Unknown);
+        let Some((an, others)) = self.analysis_at(uri, pos) else {
+            return none;
         };
         let Some(doc) = self.docs.get(uri) else {
-            return Vec::new();
+            return none;
         };
         let ix = self.shared.read();
-        resolve::goto(
-            &ix,
+        let q = resolve::Query {
+            ix: &ix,
             doc,
-            &an,
+            an: &an,
+            others: &others,
             pos,
             mode,
+        };
+        resolve::goto(&q, &mut self.parsers, &self.shared.opts)
+    }
+
+    /// Open documents whose symbols must be taken from their live text.
+    fn live_docs(&mut self, except: Option<&str>, words: &[&[u8]], outside: bool) -> Vec<LiveDoc> {
+        let ix = self.shared.read();
+        self.docs.live(
+            &ix,
+            except,
+            words,
+            outside,
             &mut self.parsers,
             &self.shared.opts,
         )
     }
 
-    fn root_paths(&self) -> Vec<PathBuf> {
-        self.shared
-            .filter()
-            .roots
-            .iter()
-            .map(|r| r.path.clone())
-            .collect()
+    fn analysis(&mut self, uri: &str) -> Option<Arc<Analysis>> {
+        let indexed = self.docs.use_index(uri, &self.shared.read());
+        self.docs
+            .analysis(uri, indexed, &mut self.parsers, &self.shared.opts)
+    }
+
+    /// Analysis of the document, and of the other live documents that
+    /// contain the word at `pos`.
+    fn analysis_at(
+        &mut self,
+        uri: &str,
+        pos: lsp_types::Position,
+    ) -> Option<(Arc<Analysis>, Vec<LiveDoc>)> {
+        let an = self.analysis(uri)?;
+        let doc = self.docs.get(uri)?;
+        let text = doc.text.clone();
+        let word = crate::text::word_at(text.as_bytes(), doc.offset(pos));
+        let others = match word {
+            Some(w) => self.live_docs(Some(uri), &[&text.as_bytes()[w]], false),
+            None => Vec::new(),
+        };
+        Some((an, others))
     }
 
     /// `dir/file.c:12`, relative to the workspace folder holding the file.
     fn location_label(&self, path: &Path, line: u32) -> String {
-        let filter = self.shared.filter();
-        let rel = filter
+        let rel = self
             .roots
             .iter()
-            .find_map(|r| path.strip_prefix(&r.path).ok())
+            .filter_map(|r| r.relative(path))
+            .min_by_key(|p| p.as_os_str().len())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|| {
                 path.file_name()
@@ -565,13 +675,7 @@ impl Server {
         let offset = doc.offset(pos);
         let word = crate::text::word_at(text.as_bytes(), offset)?;
         let name = text.as_bytes()[word.clone()].to_vec();
-        if features::is_keyword(&name)
-            || !features::is_code_identifier(
-                text.as_bytes(),
-                word.start,
-                &self.shared.opts.keywords,
-            )
-        {
+        if features::is_keyword(&name) {
             return None;
         }
         let open = self
@@ -583,73 +687,65 @@ impl Server {
             .collect();
         Some(FallbackJob {
             name,
-            current: Some((doc.uri.clone(), text)),
+            current: (doc.uri.clone(), text, word.start),
             current_key: doc.key.clone(),
             current_dir: doc.path.as_deref().and_then(Path::parent).map(path_key),
             open,
-            roots: self.root_paths(),
+            roots: self.roots.clone(),
             def_macros: self.shared.opts.def_macros.clone(),
+            member: None,
+            others: Vec::new(),
         })
     }
 
     fn run_fallback(&self, id: RequestId, job: FallbackJob) {
         let shared = self.shared.clone();
-        let tx = self.conn_tx.clone();
-        let cancelled = self.cancelled.clone();
-        let flag = self.cancel_flag.clone();
-        let rid = id.clone();
-        let ok = self.worker.run(Box::new(move || {
-            if take_cancelled(&cancelled, &rid) {
-                let _ = tx.send(cancelled_response(rid));
-                return;
-            }
-            let r = features::fallback_definitions(
-                job,
-                &shared.index,
-                &shared.opts.keywords,
-                shared.cfg.max_file_size(),
-                &flag,
-            );
-            let v = if r.is_empty() {
-                Value::Null
-            } else {
-                serde_json::to_value(GotoDefinitionResponse::Array(r)).unwrap_or(Value::Null)
-            };
-            let _ = tx.send(Message::Response(Response::new_ok(rid, v)));
-        }));
-        if !ok {
-            self.respond(id, Value::Null);
-        }
+        self.quick.run(
+            &self.conn_tx,
+            id,
+            Box::new(move |flag| {
+                let r = features::fallback_definitions(
+                    job,
+                    &shared.index,
+                    &shared.opts.keywords,
+                    shared.cfg.max_file_size(),
+                    flag,
+                );
+                if r.is_empty() {
+                    Value::Null
+                } else {
+                    to_value(GotoDefinitionResponse::Array(r))
+                }
+            }),
+        );
     }
 
     fn hover(&mut self, id: RequestId, uri: &str, pos: lsp_types::Position) {
-        let Some(an) = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)
-        else {
+        let Some((an, others)) = self.analysis_at(uri, pos) else {
             return self.respond(id, Value::Null);
         };
         let Some(doc) = self.docs.get(uri) else {
             return self.respond(id, Value::Null);
         };
-        let lang = if doc.lang == crate::extract::Lang::Cpp {
+        let lang = if an.lang == crate::extract::Lang::Cpp {
             "cpp"
         } else {
             "c"
         };
         let ix = self.shared.read();
-        let outcome = resolve::analyze(
-            &ix,
+        let q = resolve::Query {
+            ix: &ix,
             doc,
-            &an,
+            an: &an,
+            others: &others,
             pos,
-            Mode::Definition,
-            &mut self.parsers,
-            &self.shared.opts,
-        );
+            mode: Mode::Definition,
+        };
+        let outcome = resolve::analyze(&q, &mut self.parsers, &self.shared.opts);
         let lsp_range = |a: usize, b: usize| {
-            let (sl, sc) = an.li.position(&an.buf, a);
-            let (el, ec) = an.li.position(&an.buf, b);
+            let raw = doc.text.as_bytes();
+            let (sl, sc) = an.li.position(raw, a);
+            let (el, ec) = an.li.position(raw, b);
             lsp_types::Range::new(
                 lsp_types::Position::new(sl, sc),
                 lsp_types::Position::new(el, ec),
@@ -669,12 +765,12 @@ impl Server {
                     code: lines.join("\n").trim().to_string(),
                     note: Some("local".into()),
                 };
-                let (line, _) = an.li.position(&an.buf, name);
+                let (line, _) = an.li.position(bytes, name);
                 let label = match &doc.path {
                     Some(p) => self.location_label(p, line),
                     None => format!("line {}", line + 1),
                 };
-                let w = crate::text::word_at(&an.buf, name).unwrap_or(name..name);
+                let w = crate::text::word_at(bytes, name).unwrap_or(name..name);
                 let range = Some(lsp_range(w.start, w.end));
                 drop(ix);
                 return self.respond(
@@ -688,7 +784,9 @@ impl Server {
                     },
                 );
             }
-            resolve::Outcome::Cands { cands, word, .. } if !cands.is_empty() => {
+            resolve::Outcome::Cands {
+                cands, word, name, ..
+            } if !cands.is_empty() => {
                 let more = cands.len() - 1;
                 let c = &cands[0];
                 let t = hover::Target {
@@ -696,21 +794,21 @@ impl Server {
                     def: c.def,
                     line: c.line,
                     col: c.col,
-                    name: an.buf[word.clone()].to_vec(),
+                    name: name.clone(),
                     container: c.container.to_vec(),
                 };
                 let src = match c.file {
                     None => (
                         HoverSource::Text(doc.text.clone()),
                         doc.uri.clone(),
-                        doc.version as u64,
+                        doc.stamp,
                         doc.path.clone(),
                     ),
                     Some(f) => match self.docs.by_key(&f.key) {
                         Some(d) => (
                             HoverSource::Text(d.text.clone()),
                             d.uri.clone(),
-                            d.version as u64,
+                            d.stamp,
                             d.path.clone(),
                         ),
                         None => (
@@ -738,68 +836,35 @@ impl Server {
             "{key}\u{0}{}\u{0}{}\u{0}{}",
             target.line, target.col, target.kind as u8
         );
-        let roots = self.root_paths();
+        let roots = self.roots.clone();
         let max = self.shared.cfg.max_file_size();
         let cache = self.hover_cache.clone();
-        let tx = self.conn_tx.clone();
-        let cancelled = self.cancelled.clone();
-        let rid = id.clone();
         let lang = lang.to_string();
-        let ok = self.worker.run(Box::new(move || {
-            if take_cancelled(&cancelled, &rid) {
-                let _ = tx.send(cancelled_response(rid));
-                return;
-            }
-            let lock = |c: &Mutex<hover::Cache>| {
-                c.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&cache_key, stamp)
-            };
-            let snip = match lock(&cache) {
-                Some(s) => Some(s),
-                None => {
-                    let w = match &source {
-                        HoverSource::Text(t) => {
-                            Some(hover::window_from_bytes(t.as_bytes(), target.line))
-                        }
-                        HoverSource::File(p) => {
-                            let roots = features::canonical_roots(&roots);
-                            if features::file_readable(p, &roots, max) {
-                                std::fs::File::open(p)
-                                    .and_then(|f| hover::window_from_reader(f, target.line))
-                                    .ok()
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    let s = w.and_then(|w| hover::snippet(&w, &target)).map(Arc::new);
-                    if let Some(s) = &s {
-                        cache.lock().unwrap_or_else(|p| p.into_inner()).put(
-                            cache_key,
-                            stamp,
-                            s.clone(),
-                        );
+        let job = move |_: &AtomicBool| {
+            let known = lock(&cache).get(&cache_key, stamp);
+            let snip = known.or_else(|| {
+                let w = match &source {
+                    HoverSource::Text(t) => hover::window_from_bytes(t.as_bytes(), target.line),
+                    HoverSource::File(p) if scan::readable(p, &roots, max) => {
+                        hover::window_from_file(p, max, target.line).ok()?
                     }
-                    s
-                }
-            };
-            let v = match snip {
-                Some(s) => serde_json::to_value(Hover {
+                    HoverSource::File(_) => return None,
+                };
+                let s = Arc::new(hover::snippet(&w, &target)?);
+                lock(&cache).put(cache_key, stamp, s.clone());
+                Some(s)
+            });
+            snip.map_or(Value::Null, |s| {
+                to_value(Hover {
                     contents: HoverContents::Markup(MarkupContent {
                         kind: MarkupKind::Markdown,
                         value: hover::render(&s, &lang, &label, more),
                     }),
                     range: Some(range),
                 })
-                .unwrap_or(Value::Null),
-                None => Value::Null,
-            };
-            let _ = tx.send(Message::Response(Response::new_ok(rid, v)));
-        }));
-        if !ok {
-            self.respond(id, Value::Null);
-        }
+            })
+        };
+        self.quick.run(&self.conn_tx, id, Box::new(job));
     }
 
     fn prepare_call_hierarchy(
@@ -807,25 +872,22 @@ impl Server {
         uri: &str,
         pos: lsp_types::Position,
     ) -> Vec<lsp_types::CallHierarchyItem> {
-        let Some(an) = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)
-        else {
+        let Some((an, others)) = self.analysis_at(uri, pos) else {
             return Vec::new();
         };
         let Some(doc) = self.docs.get(uri) else {
             return Vec::new();
         };
         let ix = self.shared.read();
-        let outcome = resolve::analyze(
-            &ix,
+        let q = resolve::Query {
+            ix: &ix,
             doc,
-            &an,
+            an: &an,
+            others: &others,
             pos,
-            Mode::Definition,
-            &mut self.parsers,
-            &self.shared.opts,
-        );
+            mode: Mode::Definition,
+        };
+        let outcome = resolve::analyze(&q, &mut self.parsers, &self.shared.opts);
         let resolve::Outcome::Cands {
             resolver,
             name,
@@ -847,7 +909,7 @@ impl Server {
                 .into_iter()
                 .filter(callable)
                 .collect();
-            picked = resolve::rank(all, resolve::Ctx::Ident, Mode::Definition);
+            picked = resolve::rank(all, resolve::Ctx::Ident, Mode::Definition, false);
         }
         picked
             .iter()
@@ -877,33 +939,40 @@ impl Server {
         pos: lsp_types::Position,
         include_declaration: bool,
     ) -> Option<RefJob> {
-        let an = self
-            .docs
-            .analysis(uri, &mut self.parsers, &self.shared.opts)?;
+        let an = self.analysis(uri)?;
         let doc = self.docs.get(uri)?;
         let offset = doc.offset(pos);
-        let word = crate::text::word_at(&an.buf, offset)?;
-        let name = an.buf[word.clone()].to_vec();
+        // As written, not neutralized: macros can be searched as well.
+        let raw = doc.text.as_bytes();
+        let word = crate::text::word_at(raw, offset)?;
+        let name = raw[word.clone()].to_vec();
         // Local variable: only its scope in this document.
-        let mut local_range = None;
-        if let Some((tref, base)) =
-            an.tree_at(offset, doc.lang, &mut self.parsers, &self.shared.opts)
-        {
-            let tree = tref.get();
-            if let Some(n) = tree
-                .root_node()
-                .descendant_for_byte_range(word.start - base, word.end - base)
-            {
-                if n.kind() == "identifier"
-                    && n.byte_range() == (word.start - base..word.end - base)
-                {
-                    if let Some(l) = resolve::find_local(n, &an.buf[base..], &name) {
-                        local_range = Some(base + l.scope.start_byte()..base + l.scope.end_byte());
-                    }
+        let mut local_range = resolve::macro_param(raw, word.start, &name).map(|p| p.1);
+        let tree = match local_range {
+            Some(_) => None,
+            None => an.tree_at(offset, &mut self.parsers, &self.shared.opts),
+        };
+        if let Some((tref, base)) = tree {
+            let root = tref.get().root_node();
+            if let Some(n) = root.descendant_for_byte_range(word.start - base, word.end - base) {
+                let chunk = &an.buf[base..];
+                let exact = n.byte_range() == (word.start - base..word.end - base);
+                let local = if an.buf[word.clone()] != name[..] {
+                    resolve::find_local_at(root, n, word.start - base, chunk, &name)
+                } else if n.kind() == "identifier" && exact {
+                    resolve::find_local(root, n, chunk, &name)
+                } else {
+                    None
+                };
+                let local = local.filter(|l| !l.external);
+                if let Some(l) = local {
+                    local_range = Some(base + l.scope.start_byte()..base + l.scope.end_byte());
                 }
             }
         }
         let current_dir = doc.path.as_deref().and_then(Path::parent).map(path_key);
+        let current = Some((doc.uri.clone(), doc.text.clone()));
+        let current_key = doc.key.clone();
         let open = self
             .docs
             .docs
@@ -911,22 +980,34 @@ impl Server {
             .filter(|d| d.uri != uri)
             .filter_map(|d| d.key.clone().map(|k| (k, d.uri.clone(), d.text.clone())))
             .collect();
+        let live = if include_declaration || local_range.is_some() {
+            Vec::new()
+        } else {
+            self.live_docs(None, &[&name], false)
+        };
+        let live_decls = live
+            .iter()
+            .flat_map(|d| {
+                let fs = d.analysis.symbols.as_ref();
+                let id = fs.and_then(|fs| fs.strings.get(&name));
+                fs.into_iter()
+                    .flat_map(|fs| fs.syms.iter())
+                    .filter(move |s| Some(s.name) == id && s.kind != SymKind::Call)
+                    .map(|s| (d.key.clone(), s.line, s.col))
+            })
+            .collect();
         Some(RefJob {
             name,
             include_declaration,
             max: self.shared.cfg.references.max_results,
-            current: Some((doc.uri.clone(), doc.text.clone())),
+            current,
             local_range,
-            current_key: doc.key.clone(),
+            current_key,
             current_dir,
             open,
-            roots: self
-                .shared
-                .filter()
-                .roots
-                .iter()
-                .map(|r| r.path.clone())
-                .collect(),
+            live_decls,
+            live_keys: live.into_iter().map(|d| d.key).collect(),
+            roots: self.roots.clone(),
         })
     }
 
@@ -967,6 +1048,7 @@ impl Server {
                 if let Ok(p) =
                     serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(params)
                 {
+                    self.docs.saved(p.text_document.uri.as_str());
                     if let Some(path) = uri_to_path(p.text_document.uri.as_str()) {
                         self.file_changed(vec![path]);
                     }
@@ -988,7 +1070,7 @@ impl Server {
                 if let Ok(p) =
                     serde_json::from_value::<lsp_types::DidChangeWorkspaceFoldersParams>(params)
                 {
-                    let mut roots: Vec<Root> = self.shared.filter().roots.clone();
+                    let roots = &mut self.roots;
                     for r in &p.event.removed {
                         if let Some(path) = uri_to_path(r.uri.as_str()) {
                             let k = path_key(&path);
@@ -1004,7 +1086,7 @@ impl Server {
                         }
                     }
                     self.shared.abort.store(true, Ordering::SeqCst);
-                    let _ = self.indexer_tx.send(Cmd::SetRoots(roots));
+                    let _ = self.indexer_tx.send(Cmd::SetRoots(self.roots.clone()));
                 }
             }
             "$/cancelRequest" => {
@@ -1013,42 +1095,101 @@ impl Server {
                         lsp_types::NumberOrString::Number(n) => n.into(),
                         lsp_types::NumberOrString::String(s) => s.into(),
                     };
-                    if let Ok(mut c) = self.cancelled.lock() {
-                        c.push(id);
-                        if c.len() > 256 {
-                            c.drain(..128);
-                        }
-                    }
+                    self.search.cancel(&id);
+                    self.quick.cancel(&id);
                 }
             }
             _ => {}
         }
     }
 
-    fn file_changed(&self, paths: Vec<PathBuf>) {
+    fn file_changed(&self, mut paths: Vec<PathBuf>) {
+        // Build outputs, `.git`, ...: not worth waking up the indexer.
+        let filter = self.shared.filter();
+        paths.retain(|p| filter.may_matter(p));
+        drop(filter);
         if !paths.is_empty() {
             let _ = self.indexer_tx.send(Cmd::Changed(paths));
         }
     }
 }
 
-fn take_cancelled(c: &Mutex<Vec<RequestId>>, id: &RequestId) -> bool {
-    match c.lock() {
-        Ok(mut v) => match v.iter().position(|x| x == id) {
-            Some(i) => {
-                v.remove(i);
-                true
-            }
-            None => false,
-        },
-        Err(_) => false,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
 
-fn cancelled_response(id: RequestId) -> Message {
-    Message::Response(Response::new_err(
-        id,
-        ErrorCode::RequestCanceled as i32,
-        "cancelled".into(),
-    ))
+    fn answer(rx: &crossbeam_channel::Receiver<Message>) -> (RequestId, Result<Value, i32>) {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Message::Response(r)) => (r.id, r.result.ok_or(r.error.map_or(0, |e| e.code))),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_request_gets_exactly_one_answer() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new("test", out.clone());
+        let (started_tx, started) = crossbeam_channel::bounded(1);
+        // Runs until it is cancelled.
+        w.run(
+            &out,
+            1.into(),
+            Box::new(move |flag| {
+                let _ = started_tx.send(());
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Value::Null
+            }),
+        );
+        w.run(&out, 2.into(), Box::new(|_| unreachable!("cancelled")));
+        w.run(&out, 3.into(), Box::new(|_| panic!("a bug (expected)")));
+        w.run(&out, 4.into(), Box::new(|_| serde_json::json!("done")));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        w.cancel(&2.into());
+        w.cancel(&1.into());
+        let cancelled = ErrorCode::RequestCanceled as i32;
+        assert_eq!(answer(&rx), (1.into(), Err(cancelled)));
+        assert_eq!(answer(&rx), (2.into(), Err(cancelled)));
+        assert_eq!(
+            answer(&rx),
+            (3.into(), Err(ErrorCode::InternalError as i32))
+        );
+        assert_eq!(answer(&rx), (4.into(), Ok("done".into())));
+        w.stop();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stopping_does_not_wait_for_long_searches() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new("test", out.clone());
+        for i in 0..3 {
+            w.run(
+                &out,
+                i.into(),
+                Box::new(|flag| {
+                    while !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Value::Null
+                }),
+            );
+        }
+        w.stop();
+        assert_eq!(rx.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn works_without_a_thread() {
+        let (out, rx) = crossbeam_channel::unbounded();
+        let w = Worker {
+            tx: None,
+            handle: None,
+            cancel: Arc::default(),
+        };
+        w.run(&out, 7.into(), Box::new(|_| serde_json::json!(1)));
+        assert_eq!(answer(&rx), (7.into(), Ok(1.into())));
+    }
 }

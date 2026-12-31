@@ -7,7 +7,9 @@
 pub mod log;
 pub mod cache;
 pub mod calls;
+pub mod compact;
 pub mod config;
+pub mod dialect;
 pub mod docs;
 pub mod extract;
 pub mod features;
@@ -19,6 +21,7 @@ pub mod lexer;
 pub mod resolve;
 pub mod scan;
 pub mod server;
+pub mod storage;
 pub mod symbols;
 pub mod text;
 pub mod uri;

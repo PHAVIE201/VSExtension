@@ -142,3 +142,30 @@ fn call_hierarchy_can_be_disabled() {
     assert!(prepare(&mut l, "calls/calls.c", "    |mid();\n    (void)fact").is_null());
     l.shutdown();
 }
+
+#[test]
+fn calls_from_functions_declared_by_a_macro() {
+    let f = Fixture::with(&[(
+        "tasks.c",
+        "\
+static void helper(void *p) { }
+static TASK_FUNCTION( idle, pvArg )
+{
+    helper( pvArg );
+}
+TASK_FUNCTION( timer, pvArg ) /* no parameter is used */
+{
+    helper( 0 );
+}
+",
+    )]);
+    let mut l = f.server(json!({}));
+    l.open("tasks.c");
+    let item = prepare(&mut l, "tasks.c", "void |helper(")[0].clone();
+    let inc = l.request("callHierarchy/incomingCalls", json!({ "item": item }));
+    let mut from = names(&inc, "from");
+    from.sort();
+    assert_eq!(from[0], "idle");
+    assert_eq!(from.len(), 2, "{from:?}");
+    l.shutdown();
+}

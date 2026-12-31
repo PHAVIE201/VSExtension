@@ -5,6 +5,7 @@
 //! only the rendered snippets of the last `CACHE_SIZE` hovers are cached.
 
 use std::io::{self, Read};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::symbols::SymKind;
@@ -118,6 +119,22 @@ pub fn window_from_reader(mut r: impl Read, line: u32) -> io::Result<Window> {
         w.first = cur_line;
     }
     Ok(w)
+}
+
+/// Window of a file on disk, streamed (a header may have tens of MB).
+pub fn window_from_file(path: &Path, max: u64, line: u32) -> io::Result<Window> {
+    let (mut f, _) = crate::scan::open_file(path, max)?;
+    let mut mark = Vec::with_capacity(3);
+    f.by_ref().take(3).read_to_end(&mut mark)?;
+    match &mark[..] {
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => {
+            drop(f);
+            let text = crate::scan::read_text(path, max)?;
+            Ok(window_from_bytes(&text, line))
+        }
+        [0xEF, 0xBB, 0xBF] => window_from_reader(f, line),
+        _ => window_from_reader(mark.chain(f), line),
+    }
 }
 
 pub fn window_from_bytes(text: &[u8], line: u32) -> Window {
@@ -270,6 +287,117 @@ fn head_start(w: &Window, code: &[Vec<u8>], l: u32, at: usize) -> u32 {
     start
 }
 
+/// `///<`, `//!<`, `/**<`, `/*!<`: a comment about what is in front of it.
+fn is_trailing_doc(b: &[u8]) -> bool {
+    matches!(
+        b,
+        [b'/', b'/', b'/' | b'!', b'<', ..] | [b'/', b'*', b'*' | b'!', b'<', ..]
+    )
+}
+
+/// The trailing doc comment of a field, enum constant or macro.
+struct TrailingDoc {
+    /// Line it starts on.
+    line: u32,
+    lines: Vec<Vec<u8>>,
+}
+
+/// Look for a trailing doc comment behind the symbol that ends at byte `at`
+/// of `line`: before the `,` or `;` that ends it, directly after that, or at
+/// the start of the next line.
+fn trailing_doc(w: &Window, line: u32, at: usize, is_macro: bool) -> Option<TrailingDoc> {
+    let mut ended = false;
+    let mut depth = 0i32;
+    let mut in_block = false;
+    let mut from = at;
+    for l in line..=w.last().min(line + AHEAD_LINES) {
+        let row = w.get(l)?;
+        if ended && !in_block && l > line && !is_trailing_doc(trim(row)) {
+            return None;
+        }
+        let mut i = std::mem::take(&mut from).min(row.len());
+        while i < row.len() {
+            let rest = &row[i..];
+            if in_block {
+                let Some(p) = memchr::memmem::find(rest, b"*/") else {
+                    break;
+                };
+                in_block = false;
+                i += p + 2;
+                continue;
+            }
+            if is_trailing_doc(rest) {
+                return Some(TrailingDoc {
+                    line: l,
+                    lines: trailing_lines(w, l, i),
+                });
+            }
+            match rest {
+                [b'/', b'/', ..] => break,
+                [b'/', b'*', ..] => {
+                    in_block = true;
+                    i += 2;
+                    continue;
+                }
+                [q @ (b'"' | b'\''), ..] => {
+                    i += 1;
+                    while i < row.len() && row[i] != *q {
+                        i += if row[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let c = rest[0];
+            i += 1;
+            if is_macro || c.is_ascii_whitespace() {
+                continue;
+            }
+            match c {
+                _ if ended => return None, // the next member
+                b'(' | b'[' | b'{' => depth += 1,
+                b'}' if depth == 0 => return None,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' | b';' if depth <= 0 => ended = true,
+                _ => {}
+            }
+        }
+        ended |= is_macro && !trim(row).ends_with(b"\\");
+    }
+    None
+}
+
+/// The comment that starts at byte `at` of `line`, with its other lines.
+fn trailing_lines(w: &Window, line: u32, at: usize) -> Vec<Vec<u8>> {
+    let first = trim(&w.get(line).unwrap_or(b"")[at..]);
+    let block = first.starts_with(b"/*");
+    let mut out = Vec::new();
+    let mut next = Some(first);
+    let mut l = line;
+    while let Some(row) = next {
+        let end = match memchr::memmem::find(row, b"*/") {
+            Some(p) if block => Some(p + 2),
+            _ => None,
+        };
+        out.push(row[..end.unwrap_or(row.len())].to_vec());
+        l += 1;
+        next = w
+            .get(l)
+            .map(trim)
+            .filter(|r| end.is_none() && (block || is_trailing_doc(r)));
+    }
+    if out.len() > MAX_DOC_LINES {
+        out.truncate(MAX_DOC_LINES - 1);
+        out.push(if block {
+            b"... */".to_vec()
+        } else {
+            b"...".to_vec()
+        });
+    }
+    out
+}
+
 /// Doc comment directly above line `start` (block or `//` lines).
 fn doc_comment(w: &Window, start: u32) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -284,8 +412,8 @@ fn doc_comment(w: &Window, start: u32) -> Vec<Vec<u8>> {
         loop {
             let l = w.get(q).unwrap_or(b"");
             if memchr::memmem::find(l, b"/*").is_some() {
-                if !trim(l).starts_with(b"/*") {
-                    return Vec::new(); // trailing comment of some code
+                if !trim(l).starts_with(b"/*") || is_trailing_doc(trim(l)) {
+                    return Vec::new(); // belongs to the code before it
                 }
                 break;
             }
@@ -302,9 +430,13 @@ fn doc_comment(w: &Window, start: u32) -> Vec<Vec<u8>> {
             out.truncate(MAX_DOC_LINES - 1);
             out.push(close);
         }
-    } else if t.starts_with(b"//") {
+    } else if t.starts_with(b"//") && !is_trailing_doc(t) {
+        let above = |q: u32| {
+            let l = trim(w.get(q).unwrap_or(b""));
+            l.starts_with(b"//") && !is_trailing_doc(l)
+        };
         let mut q = p;
-        while q > w.first && p - q < 40 && trim(w.get(q - 1).unwrap_or(b"")).starts_with(b"//") {
+        while q > w.first && p - q < 40 && above(q - 1) {
             q -= 1;
         }
         for k in q..=p {
@@ -379,7 +511,11 @@ fn parse_int(e: &[u8]) -> Option<i128> {
     } else {
         s.parse::<i128>().ok()?
     };
-    Some(if neg { -v } else { v })
+    if neg {
+        v.checked_neg()
+    } else {
+        Some(v)
+    }
 }
 
 fn is_ident(b: &[u8]) -> bool {
@@ -452,7 +588,7 @@ fn enum_value(w: &Window, code: &[Vec<u8>], line: u32, at: usize, name: &[u8]) -
             }),
             None if unsure => None,
             None if known.is_empty() => Some(0),
-            None => prev.map(|p| p + 1),
+            None => prev.and_then(|p| p.checked_add(1)),
         };
         prev = val;
         known.push((n, val));
@@ -639,6 +775,33 @@ pub fn snippet(w: &Window, t: &Target) -> Option<Snippet> {
         }
     }
     let mut lines = doc_comment(w, start);
+    if let (SymKind::EnumConst, Some(d)) = (t.kind, lines.first()) {
+        // The value was put together without its indentation.
+        let n = d.len() - d.trim_ascii_start().len();
+        for b in &mut body {
+            b.splice(0..0, d[..n].iter().copied());
+        }
+    }
+    let is_macro = matches!(t.kind, SymKind::Macro | SymKind::MacroFn);
+    if is_macro || matches!(t.kind, SymKind::Field | SymKind::EnumConst) {
+        if let Some(doc) = trailing_doc(w, t.line, at + t.name.len(), is_macro) {
+            let mut more = doc.lines.into_iter();
+            let shown = start + body.len() as u32;
+            if t.kind == SymKind::EnumConst {
+                // `NAME = value ///< text`
+                if let (Some(v), Some(d)) = (body.last_mut(), more.next()) {
+                    v.push(b' ');
+                    v.extend_from_slice(&d);
+                }
+            } else if doc.line < shown {
+                more.next(); // part of the code shown
+            }
+            let indent = body.first().map_or(0, |b| {
+                b.iter().take_while(|c| c.is_ascii_whitespace()).count()
+            });
+            body.extend(more.map(|d| [&b" ".repeat(indent + 4)[..], &d[..]].concat()));
+        }
+    }
     lines.extend(body);
     let text = render_lines(&lines).join("\n");
     Some(Snippet {
@@ -737,6 +900,82 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn trailing_doc_comments() {
+        let src = "\
+typedef enum e_err
+{
+    ERR_NONE = 0,                  ///< Everything is fine
+    ERR_ASSERT,                    /**< A check
+                                    *   failed */
+    ERR_BUSY = 5 /*!< Still working */, ERR_LAST, ///< One line
+    ERR_MULTI = ERR_BUSY + 1,      //!< First
+                                   //!< second
+    ERR_NEXT,
+    ///< On the next line
+    ERR_NO_DOC,
+    /** Above */
+    ERR_ABOVE,                     // plain
+    ERR_END                        ///< The end
+} err_t; ///< not of ERR_END
+struct s
+{
+    int first;                     ///< Number one
+    int number_two;
+    unsigned long flags : 3;       /*!< Three
+                                        bits */
+    int arr[4], other;             /**< Of both */
+    char *text;                    /* \"///<\" */
+};
+#define LIMIT (3u)                 ///< Upper limit
+#define WIDE(a, b)  \\
+    ((a) << \\
+     (b))                          /**< Shifts
+                                        a */
+#define PLAIN 1
+#define AFTER 2
+";
+        let line = |name: &str| {
+            let has = |l: &str| {
+                l.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|w| w == name)
+            };
+            src.lines().position(has).unwrap() as u32
+        };
+        let show = |name: &str, kind| snip(src, line(name), name, kind, "").code;
+        use SymKind::*;
+        for (name, kind, want) in [
+            ("ERR_NONE", EnumConst, "ERR_NONE = 0 ///< Everything is fine"),
+            ("ERR_ASSERT", EnumConst, "ERR_ASSERT = 1 /**< A check\n    *   failed */"),
+            ("ERR_LAST", EnumConst, "ERR_LAST = 6 ///< One line"),
+            ("ERR_MULTI", EnumConst, "ERR_MULTI = ERR_BUSY + 1 //!< First\n    //!< second"),
+            ("ERR_NEXT", EnumConst, "ERR_NEXT ///< On the next line"),
+            ("ERR_NO_DOC", EnumConst, "ERR_NO_DOC"),
+            ("ERR_ABOVE", EnumConst, "/** Above */\nERR_ABOVE"),
+            ("ERR_END", EnumConst, "ERR_END ///< The end"),
+            ("first", Field, "int first;                     ///< Number one"),
+            ("number_two", Field, "int number_two;"),
+            ("flags", Field, "unsigned long flags : 3;       /*!< Three\n    bits */"),
+            ("other", Field, "int arr[4], other;             /**< Of both */"),
+            ("LIMIT", Macro, "#define LIMIT (3u)                 ///< Upper limit"),
+            (
+                "WIDE",
+                MacroFn,
+                "#define WIDE(a, b)  \\\n    ((a) << \\\n     (b))                          /**< Shifts\n    a */",
+            ),
+            ("PLAIN", Macro, "#define PLAIN 1"),
+        ] {
+            assert_eq!(show(name, kind), want, "{name}");
+        }
+        let busy = snip(src, line("ERR_BUSY"), "ERR_BUSY", EnumConst, "").code;
+        assert_eq!(busy, "ERR_BUSY = 5 /*!< Still working */");
+        // Long comments are cut.
+        let long = format!("#define A 1 /**< 1\n{} */\n", "x\n".repeat(30));
+        let code = snip(&long, 0, "A", Macro, "").code;
+        assert_eq!(code.lines().count(), 6, "{code}");
+        assert!(code.ends_with("... */"), "{code}");
     }
 
     #[test]

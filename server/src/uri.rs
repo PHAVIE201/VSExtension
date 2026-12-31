@@ -48,11 +48,9 @@ pub fn strip_verbatim(p: &str) -> String {
 pub fn uri_to_path_str(uri: &str, windows: bool) -> Option<String> {
     let rest = uri.strip_prefix("file://").or_else(|| {
         // Scheme is case-insensitive.
-        if uri.len() > 7 && uri[..7].eq_ignore_ascii_case("file://") {
-            Some(&uri[7..])
-        } else {
-            None
-        }
+        uri.get(..7)
+            .filter(|s| s.eq_ignore_ascii_case("file://"))
+            .map(|_| &uri[7..])
     })?;
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (authority, path) = match rest.find('/') {

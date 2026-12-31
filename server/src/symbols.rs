@@ -1,7 +1,5 @@
 //! Symbol kinds, a compact string interner and a bloom filter.
 
-use hashbrown::HashTable;
-
 use crate::hash::hash_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -81,12 +79,77 @@ impl SymKind {
     }
 }
 
+/// Ids of strings take 26 bits (see `index::Sym`).
+pub const ID_BITS: u32 = 26;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+
+/// Hash table of string ids with linear probing: 4 bytes per slot, any size
+/// (a table that doubles is half empty right after it grew, which is 20 MB
+/// for 4 million names). The 6 bits above the id come from the hash, so that
+/// other strings are rarely looked at.
+#[derive(Clone, Default)]
+struct IdTable {
+    slots: Vec<u32>,
+    len: usize,
+}
+
+const EMPTY: u32 = u32::MAX;
+
+impl IdTable {
+    fn with_room_for(n: usize) -> IdTable {
+        IdTable {
+            // At most 80 % full.
+            slots: vec![EMPTY; (n + n / 4).max(8)],
+            len: 0,
+        }
+    }
+
+    /// 90 % (one slot must stay empty, see `find`).
+    fn is_full(&self) -> bool {
+        (self.len + 1) * 10 > self.slots.len() * 9
+    }
+
+    fn slot_and_tag(&self, h: u64) -> (usize, u32) {
+        let slot = ((h >> 32) * self.slots.len() as u64) >> 32;
+        (slot as usize, (h as u32) << ID_BITS)
+    }
+
+    fn find(&self, h: u64, is: impl Fn(u32) -> bool) -> Option<u32> {
+        let (mut i, tag) = self.slot_and_tag(h);
+        // There is always an empty slot.
+        loop {
+            match *self.slots.get(i)? {
+                EMPTY => return None,
+                s if s & !ID_MASK == tag && is(s & ID_MASK) => return Some(s & ID_MASK),
+                _ => {}
+            }
+            i += 1;
+            if i == self.slots.len() {
+                i = 0;
+            }
+        }
+    }
+
+    /// Add an id that is not in the table, which must not be full.
+    fn insert(&mut self, h: u64, id: u32) {
+        let (mut i, tag) = self.slot_and_tag(h);
+        while self.slots[i] != EMPTY {
+            i += 1;
+            if i == self.slots.len() {
+                i = 0;
+            }
+        }
+        self.slots[i] = tag | id;
+        self.len += 1;
+    }
+}
+
 /// String interner: all strings live in one arena; id 0 is the empty string.
 #[derive(Clone)]
 pub struct Interner {
     arena: Vec<u8>,
     ends: Vec<u32>,
-    table: HashTable<u32>,
+    table: IdTable,
 }
 
 impl Default for Interner {
@@ -106,11 +169,20 @@ impl Interner {
         let mut s = Interner {
             arena: Vec::new(),
             ends: vec![0],
-            table: HashTable::new(),
+            table: IdTable::default(),
         };
-        let h = hash_bytes(b"");
-        s.table.insert_unique(h, 0, |_| h);
+        s.rebuild_table(1);
         s
+    }
+
+    /// Make the table again, with room for `n` strings.
+    fn rebuild_table(&mut self, n: usize) {
+        self.table = IdTable::default(); // free the old one first
+        self.table = IdTable::with_room_for(n.max(self.ends.len()));
+        for id in 0..self.ends.len() as u32 {
+            let h = hash_bytes(Self::res(&self.arena, &self.ends, id));
+            self.table.insert(h, id);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -131,10 +203,9 @@ impl Interner {
     }
 
     pub fn get(&self, s: &[u8]) -> Option<u32> {
-        let h = hash_bytes(s);
-        self.table
-            .find(h, |&id| Self::res(&self.arena, &self.ends, id) == s)
-            .copied()
+        self.table.find(hash_bytes(s), |id| {
+            Self::res(&self.arena, &self.ends, id) == s
+        })
     }
 
     fn res<'a>(arena: &'a [u8], ends: &[u32], id: u32) -> &'a [u8] {
@@ -143,22 +214,31 @@ impl Interner {
         &arena[start..ends[i] as usize]
     }
 
+    /// The id of `s`; 0 if there is no room for more strings.
     pub fn intern(&mut self, s: &[u8]) -> u32 {
         let h = hash_bytes(s);
         let Interner { arena, ends, table } = self;
-        if let Some(&id) = table.find(h, |&id| Self::res(arena, ends, id) == s) {
+        if let Some(id) = table.find(h, |id| Self::res(arena, ends, id) == s) {
             return id;
         }
         let id = ends.len() as u32;
+        if id >= ID_MASK || arena.len() + s.len() > u32::MAX as usize {
+            return 0;
+        }
         arena.extend_from_slice(s);
         ends.push(arena.len() as u32);
-        table.insert_unique(h, id, |&id| hash_bytes(Self::res(arena, ends, id)));
+        if self.table.is_full() {
+            let n = self.ends.len();
+            self.rebuild_table(if n < 1 << 16 { n * 2 } else { n + n / 2 });
+        } else {
+            self.table.insert(h, id);
+        }
         id
     }
 
     /// Approximate heap usage in bytes.
     pub fn heap_bytes(&self) -> usize {
-        self.arena.capacity() + self.ends.capacity() * 4 + self.table.capacity() * 5
+        self.arena.capacity() + (self.ends.capacity() + self.table.slots.capacity()) * 4
     }
 
     /// Raw parts, for the cache.
@@ -181,19 +261,26 @@ impl Interner {
         if prev as usize != arena.len() {
             return None;
         }
-        let mut table = HashTable::with_capacity(ends.len());
-        for id in 0..ends.len() as u32 {
-            let h = hash_bytes(Self::res(&arena, &ends, id));
-            table.insert_unique(h, id, |&id| hash_bytes(Self::res(&arena, &ends, id)));
+        if ends.len() > ID_MASK as usize {
+            return None;
         }
-        Some(Interner { arena, ends, table })
+        let mut s = Interner {
+            arena,
+            ends,
+            table: IdTable::default(),
+        };
+        s.rebuild_table(0);
+        Some(s)
     }
 
     pub fn shrink_to_fit(&mut self) {
         self.arena.shrink_to_fit();
         self.ends.shrink_to_fit();
-        let Interner { arena, ends, table } = self;
-        table.shrink_to_fit(|&id| hash_bytes(Self::res(arena, ends, id)));
+        // (Room for some more strings stays.)
+        let n = self.ends.len();
+        if self.table.slots.len() > (n + n / 3).max(8) {
+            self.rebuild_table(0);
+        }
     }
 }
 
@@ -262,6 +349,25 @@ mod tests {
         let j = Interner::from_parts(ar.to_vec(), en.to_vec()).unwrap();
         assert_eq!(j.get(b"n123"), i.get(b"n123"));
         assert!(Interner::from_parts(vec![1, 2], vec![0, 5]).is_none());
+    }
+
+    #[test]
+    fn interner_of_every_size() {
+        let word = |k: usize| format!("name_{}", k * 7919);
+        let mut i = Interner::new();
+        for n in 0..3000 {
+            assert_eq!(i.get(word(n).as_bytes()), None);
+            assert_eq!(i.intern(word(n).as_bytes()), n as u32 + 1);
+            if n % 97 == 0 {
+                i.shrink_to_fit();
+            }
+            if n % 101 == 0 {
+                for k in 0..=n {
+                    assert_eq!(i.get(word(k).as_bytes()), Some(k as u32 + 1));
+                }
+            }
+        }
+        assert!(i.table.slots.contains(&EMPTY));
     }
 
     #[test]

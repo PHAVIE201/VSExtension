@@ -38,6 +38,12 @@ jobs:
         with:
           workspaces: server
 
+      - name: Rule Zero (nothing may write to the user's repository)
+        shell: bash
+        run: |
+          python scripts/check_rule_zero.py --self-test
+          python scripts/check_rule_zero.py --list
+
       - name: cargo fmt
         working-directory: server
         run: cargo fmt --check
@@ -79,7 +85,7 @@ jobs:
         working-directory: client
         run: npm run build
 
-      - name: Client manifest checks
+      - name: Client manifest and storage checks
         working-directory: client
         run: npm test
 
@@ -94,6 +100,24 @@ jobs:
           cp "server/target/release/${{ matrix.exe }}" client/bin/
           cd client
           npx vsce package --target ${{ matrix.vsce_target }} -o ../c-nav-lite-${{ matrix.vsce_target }}.vsix
+
+      # The packaged extension in a real VS Code. The workspace is compared
+      # before and after: nothing in it may change.
+      - name: End-to-end tests
+        shell: bash
+        run: |
+          vsix="c-nav-lite-${{ matrix.vsce_target }}.vsix"
+          if [ "$RUNNER_OS" = Linux ]; then
+            unzip -q "$vsix" -d "$RUNNER_TEMP/vsix" # keeps the executable bit
+            cd client
+            xvfb-run -a node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
+            # The oldest version the manifest allows.
+            VSCODE_VERSION=1.82.0 xvfb-run -a node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
+          else
+            python -m zipfile -e "$vsix" "$RUNNER_TEMP/vsix"
+            cd client
+            node test/e2e/run.mjs "$RUNNER_TEMP/vsix/extension"
+          fi
 
       - uses: actions/upload-artifact@v7.0.2
         with:

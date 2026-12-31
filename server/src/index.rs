@@ -12,21 +12,18 @@
 //!
 //! No file content and no syntax tree is kept.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::extract::FileSymbols;
-use crate::symbols::{Bloom, Interner, SymKind};
+use crate::symbols::{Bloom, Interner, SymKind, ID_BITS};
 
 pub const NONE: u32 = u32::MAX;
 
-/// Interned ids (name, container, type) use 26 bits: up to 67M distinct
-/// strings. The 6 spare bits of each of the three id words hold 18 bits of
-/// column.
-const ID_BITS: u32 = 26;
+// Interned ids (name, container, type) use 26 bits: up to 67M distinct
+// strings. The 6 spare bits of each of the three id words hold 18 bits of
+// column.
 const ID_MASK: u32 = (1 << ID_BITS) - 1;
-/// Number of distinct strings the index can hold.
-pub const MAX_NAMES: usize = 1 << ID_BITS;
 const LINE_BITS: u32 = 27;
 const LINE_MAX: u32 = (1 << LINE_BITS) - 1;
 const COL_MAX: u32 = (1 << 18) - 1;
@@ -186,9 +183,20 @@ pub struct FileRec {
     pub bloom: Bloom,
     pub dir: u32,
     pub deprioritized: bool,
+    /// Matches `preferPaths`. Not in the cache file: the setting can change
+    /// without a new index.
+    pub preferred: bool,
     pub live: bool,
     /// Number of `Call` symbols in the file's range.
     pub calls: u32,
+}
+
+impl FileRec {
+    /// Order of the files when nothing else tells them apart, as seen from
+    /// the directory `dir`: preferred, same directory, not a test folder.
+    pub fn rank(&self, dir: Option<u32>) -> (bool, bool, bool) {
+        (!self.preferred, Some(self.dir) != dir, self.deprioritized)
+    }
 }
 
 #[derive(Default)]
@@ -219,6 +227,7 @@ pub struct NewFile<'a> {
     pub mtime: u64,
     pub size: u64,
     pub deprioritized: bool,
+    pub preferred: bool,
     pub symbols: &'a FileSymbols,
     pub bloom: Bloom,
 }
@@ -247,6 +256,13 @@ impl Index {
 
     pub fn file_id(&self, key: &str) -> Option<u32> {
         self.by_key.get(key).copied()
+    }
+
+    /// Mark the files for which `f` (called with their path) is true.
+    pub fn set_preferred(&mut self, f: impl Fn(&Path) -> bool) {
+        for rec in &mut self.files {
+            rec.preferred = rec.live && f(Path::new(&rec.path));
+        }
     }
 
     pub fn file(&self, id: u32) -> Option<&FileRec> {
@@ -372,6 +388,7 @@ impl Index {
                     bloom: Bloom::default(),
                     dir,
                     deprioritized: false,
+                    preferred: false,
                     live: false,
                     calls: 0,
                 });
@@ -390,14 +407,12 @@ impl Index {
             let slot = map.get_mut(l as usize)?;
             if *slot == NONE {
                 let text = local.resolve(l);
-                *slot = match names.get(text) {
-                    Some(id) => id,
-                    None if names.len() < MAX_NAMES => names.intern(text),
-                    None => {
-                        full = true;
-                        return None;
-                    }
-                };
+                let id = names.intern(text);
+                if id == 0 && !text.is_empty() {
+                    full = true;
+                    return None;
+                }
+                *slot = id;
             }
             Some(*slot)
         };
@@ -438,6 +453,7 @@ impl Index {
         rec.bloom = f.bloom;
         rec.dir = dir;
         rec.deprioritized = f.deprioritized;
+        rec.preferred = f.preferred;
         rec.live = true;
         rec.calls = calls;
         self.live_calls += calls as usize;
@@ -463,20 +479,26 @@ impl Index {
         true
     }
 
-    /// Remove every file whose key starts with `prefix` + separator (a
-    /// deleted directory).
-    pub fn remove_prefix(&mut self, prefix: &str) -> usize {
+    /// Remove the files with these keys, and every file below a directory
+    /// with one of these keys.
+    pub fn remove_all(&mut self, gone: &HashSet<String>) -> usize {
+        if gone.is_empty() {
+            return 0;
+        }
+        let sep = std::path::MAIN_SEPARATOR;
         let keys: Vec<String> = self
             .by_key
             .keys()
-            .filter(|k| crate::uri::is_within_native(k, prefix) && k.as_str() != prefix)
+            .filter(|k| {
+                gone.contains(k.as_str())
+                    || k.match_indices(sep).any(|(i, _)| gone.contains(&k[..i]))
+            })
             .cloned()
             .collect();
-        let n = keys.len();
-        for k in keys {
-            self.remove_file(&k);
+        for k in &keys {
+            self.remove_file(k);
         }
-        n
+        keys.len()
     }
 
     pub fn clear(&mut self) {
@@ -696,6 +718,7 @@ mod tests {
             mtime: 1,
             size: 2,
             deprioritized: false,
+            preferred: false,
             symbols: &s,
             bloom: Bloom::default(),
         })
@@ -724,16 +747,24 @@ mod tests {
     }
 
     #[test]
-    fn remove_prefix_handles_dirs() {
+    fn remove_all_handles_files_and_dirs() {
+        let native = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
         let mut ix = Index::new();
-        if cfg!(windows) {
-            return;
+        for (k, name) in [
+            ("/r/sub/a.c", "a1"),
+            ("/r/sub/deep/b.c", "b1"),
+            ("/r/subx/c.c", "c1"),
+            ("/r/d.c", "d1"),
+            ("/r/e.c", "e1"),
+        ] {
+            add(&mut ix, &native(k), &format!("int {name};"));
         }
-        add(&mut ix, "/r/sub/a.c", "int a1;");
-        add(&mut ix, "/r/sub/b.c", "int b1;");
-        add(&mut ix, "/r/subx/c.c", "int c1;");
-        assert_eq!(ix.remove_prefix("/r/sub"), 2);
-        assert_eq!(ix.file_count(), 1);
+        let gone = |v: &[&str]| v.iter().map(|k| native(k)).collect::<HashSet<_>>();
+        assert_eq!(ix.remove_all(&gone(&["/r/sub", "/r/d.c", "/r/none"])), 3);
+        assert_eq!(ix.file_count(), 2);
+        assert_eq!(ix.lookup(b"c1").len(), 1);
+        assert_eq!(ix.lookup(b"b1").len(), 0);
+        assert_eq!(ix.remove_all(&HashSet::new()), 0);
     }
 
     #[test]

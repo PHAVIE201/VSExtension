@@ -2,7 +2,7 @@
   "name": "c-nav-lite",
   "displayName": "C Nav Lite",
   "description": "Fast, lightweight Go to Definition for large embedded C/C++ codebases.",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "publisher": "phavie201",
   "license": "MIT",
   "icon": "icon.png",
@@ -151,6 +151,14 @@
           ],
           "description": "Results in folders with these names rank lower."
         },
+        "cNavLite.preferPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Globs of files whose results rank first."
+        },
         "cNavLite.logLevel": {
           "type": "string",
           "enum": [
@@ -217,8 +225,9 @@
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify --legal-comments=none",
     "watch": "npm run build -- --watch",
-    "lint": "eslint src scripts && tsc --noEmit",
-    "test": "node scripts/check-package.mjs",
+    "lint": "eslint src scripts test && tsc --noEmit",
+    "test": "node scripts/check-package.mjs && node --test test/storage.test.mjs",
+    "e2e": "node test/e2e/run.mjs",
     "vscode:prepublish": "node scripts/prepare-package.mjs && npm run build"
   },
   "dependencies": {
@@ -228,6 +237,7 @@
     "@eslint/js": "10.0.1",
     "@types/node": "20.19.43",
     "@types/vscode": "1.82.0",
+    "@vscode/test-electron": "2.5.2",
     "@vscode/vsce": "4.1.1",
     "esbuild": "0.25.12",
     "eslint": "10.17.0",
@@ -236,7 +246,7 @@
   },
   "overrides": {
     "@vscode/vsce": {
-      "minimatch": "11.0.13"
+      "minimatch": "11.0.25"
     }
   }
 }

@@ -155,7 +155,6 @@ pub fn utf16_len(bytes: &[u8]) -> usize {
     n
 }
 
-/// Byte length of the prefix of `line` that spans `col` UTF-16 units.
 /// Byte offset in `line` of a UTF-16 column (lossy UTF-8 view).
 pub fn utf16_col_to_byte(line: &[u8], col: usize) -> usize {
     if line.is_ascii() {
@@ -209,6 +208,25 @@ pub fn word_at(text: &[u8], offset: usize) -> Option<std::ops::Range<usize>> {
         return None;
     }
     Some(start..end)
+}
+
+/// Drop a UTF-8 byte order mark; convert UTF-16 text (recognized by its
+/// mark) to UTF-8.
+pub fn decode_bom(mut buf: Vec<u8>) -> Vec<u8> {
+    let unit: fn([u8; 2]) -> u16 = match &buf[..] {
+        [0xEF, 0xBB, 0xBF, ..] => {
+            buf.drain(..3);
+            return buf;
+        }
+        [0xFF, 0xFE, ..] => u16::from_le_bytes,
+        [0xFE, 0xFF, ..] => u16::from_be_bytes,
+        _ => return buf,
+    };
+    let units = buf[2..].as_chunks::<2>().0.iter().map(|c| unit(*c));
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect::<String>()
+        .into_bytes()
 }
 
 /// Lossy display string for bytes.
