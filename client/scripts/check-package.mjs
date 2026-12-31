@@ -1,5 +1,5 @@
 // Static checks of the extension manifest (part of `npm test`).
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -68,22 +68,19 @@ check(JSON.stringify(deps) === JSON.stringify(["vscode-languageclient"]), "only 
 for (const [n, v] of Object.entries({ ...pkg.dependencies, ...pkg.devDependencies })) {
   check(/^\d+\.\d+\.\d+$/.test(v), `dependency ${n} must be pinned to an exact version (got ${v})`);
 }
-// The bundled client must not contain networking or shell usage, and
-// everything user-facing is in English (no accented Latin letters).
-try {
-  const src = readFileSync(join(here, "..", "src", "extension.ts"), "utf8");
-  const manifest = readFileSync(join(here, "..", "package.json"), "utf8");
-  for (const [name, text] of [["extension.ts", src], ["package.json", manifest]]) {
-    check(!/[\u00C0-\u1EF9]/.test(text), `${name} must be English only`);
-  }
-  for (const bad of ["http", "https", "net", "exec(", "execSync", "shell: true", "fetch("]) {
-    const re = bad.endsWith("(") || bad.includes(":") ? bad : `from "${bad}"`;
-    check(!src.includes(re), `extension.ts must not use ${bad}`);
-  }
-  check(src.includes("shell: false"), "server must be spawned with shell: false");
-} catch (e) {
-  errors.push(String(e));
+// Everything user-facing is in English (no accented Latin letters). What the
+// code may do is checked by scripts/check_rule_zero.py.
+const src = join(here, "..", "src");
+for (const f of [...readdirSync(src).map((n) => join(src, n)), join(here, "..", "package.json")]) {
+  check(!/[\u00C0-\u1EF9]/.test(readFileSync(f, "utf8")), `${f} must be English only`);
 }
+// extension.ts replaces this method of the language client, so that a server
+// request can never edit a document; it must still exist after an update.
+const lib = join(here, "..", "node_modules", "vscode-languageclient", "lib", "common", "client.js");
+check(
+  readFileSync(lib, "utf8").includes("params => this.handleApplyWorkspaceEdit(params)"),
+  "vscode-languageclient handles workspace/applyEdit in another way: adapt refuseEdits()"
+);
 
 if (errors.length) {
   for (const e of errors) console.error("FAIL:", e);

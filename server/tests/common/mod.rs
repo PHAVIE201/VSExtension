@@ -82,9 +82,13 @@ impl Fixture {
 
     /// Server with default settings plus `opts`, index complete.
     pub fn server(&self, opts: Value) -> Lsp {
-        let mut l = Lsp::start(&self.root, Some(&self.storage), opts);
+        let mut l = self.server_without_waiting(opts);
         l.wait_ready();
         l
+    }
+
+    pub fn server_without_waiting(&self, opts: Value) -> Lsp {
+        Lsp::start(&self.root, Some(&self.storage), opts)
     }
 }
 

@@ -15,6 +15,28 @@ struct Entry {
     size: u64,
     mtime: Option<std::time::SystemTime>,
     hash: u64,
+    /// Attributes, owner, id, time of the last change of any kind, ...
+    other: Vec<i64>,
+}
+
+#[cfg(unix)]
+fn other(md: &std::fs::Metadata) -> Vec<i64> {
+    use std::os::unix::fs::MetadataExt;
+    vec![
+        md.mode() as i64,
+        md.uid() as i64,
+        md.gid() as i64,
+        md.ino() as i64,
+        md.nlink() as i64,
+        md.ctime(),
+        md.ctime_nsec(),
+    ]
+}
+
+#[cfg(windows)]
+fn other(md: &std::fs::Metadata) -> Vec<i64> {
+    use std::os::windows::fs::MetadataExt;
+    vec![md.file_attributes() as i64, md.creation_time() as i64]
 }
 
 fn snapshot(root: &Path) -> BTreeMap<String, Entry> {
@@ -36,6 +58,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Entry> {
                         size: 0,
                         mtime: md.modified().ok(),
                         hash: 0,
+                        other: other(&md),
                     },
                 );
                 walk(root, &p, out);
@@ -48,6 +71,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Entry> {
                         size: md.len(),
                         mtime: md.modified().ok(),
                         hash: c_nav_lite::hash::hash_bytes(&bytes),
+                        other: other(&md),
                     },
                 );
             }
@@ -150,8 +174,25 @@ fn exercise(l: &mut Lsp) {
 #[test]
 fn workspace_is_never_modified() {
     let f = Fixture::new();
+    for (path, text) in [
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        (".git/index", "DIRC"),
+        (".git/objects/ab/cdef", "x"),
+        (".git/info/exclude", "local_only/\n"),
+        (".vscode/settings.json", "{}\n"),
+        ("local_only/a.c", "int a;\n"),
+        ("build/out.c", "int b;\n"),
+        ("tmp~", ""),
+    ] {
+        f.write(path, text.as_bytes());
+    }
+    let mut read_only = std::fs::metadata(f.root.join("build/out.c"))
+        .unwrap()
+        .permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(f.root.join("build/out.c"), read_only).unwrap();
     let before = snapshot(&f.root);
-    assert!(before.len() > 20);
+    assert!(before.len() > 35);
     let mut l = Lsp::start(&f.root, Some(&f.storage), json!({"logLevel": "debug"}));
     l.wait_ready();
     exercise(&mut l);
@@ -172,8 +213,11 @@ fn workspace_is_never_modified() {
     assert_eq!(names, vec!["c-nav-lite.index".to_string()]);
     // And the testdata the copy came from is untouched as well.
     let original = snapshot(&testdata());
-    let copy_view: Vec<(&String, u64, u64)> =
-        after.iter().map(|(k, v)| (k, v.size, v.hash)).collect();
+    let copy_view: Vec<(&String, u64, u64)> = after
+        .iter()
+        .filter(|(k, _)| original.contains_key(*k))
+        .map(|(k, v)| (k, v.size, v.hash))
+        .collect();
     let orig_view: Vec<(&String, u64, u64)> =
         original.iter().map(|(k, v)| (k, v.size, v.hash)).collect();
     assert_eq!(copy_view, orig_view);

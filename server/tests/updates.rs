@@ -206,3 +206,63 @@ fn an_unreadable_file_is_not_forgotten() {
     wait_found(&mut l, "locked_two", 1);
     l.shutdown();
 }
+
+/// Builds, git and editors work on the files while they are being indexed:
+/// nothing is locked, on Windows either.
+#[test]
+fn files_can_be_changed_renamed_and_deleted_while_indexing() {
+    let f = Fixture::with(&[("keep.c", "int always_here;\n")]);
+    let body = "typedef struct { int a; int b; } T; int f(int x) { return x; }\n".repeat(400);
+    let name = |i: usize| format!("src/dir_{}/file_{i}.c", i % 8);
+    for i in 0..480 {
+        f.write(&name(i), format!("int here_{i};\n{body}").as_bytes());
+    }
+    let mut l = f.server_without_waiting(json!({"threads": 4}));
+    let mut busy = Duration::ZERO;
+    for i in 0..480 {
+        let path = f.root.join(name(i));
+        let t = Instant::now();
+        match i % 4 {
+            0 => std::fs::remove_file(&path).unwrap(),
+            1 => std::fs::rename(&path, path.with_extension("moved.c")).unwrap(),
+            2 => {
+                // Like an editor or git: write a new file, then replace.
+                let tmp = path.with_extension("tmp");
+                std::fs::write(&tmp, format!("int new_{i};\n")).unwrap();
+                std::fs::rename(&tmp, &path).unwrap();
+            }
+            _ => std::fs::write(&path, format!("int new_{i};\n")).unwrap(),
+        }
+        busy = busy.max(t.elapsed());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(busy < Duration::from_secs(2), "blocked for {busy:?}");
+    let dirs: Vec<_> = (0..8)
+        .map(|i| f.root.join(format!("src/dir_{i}")))
+        .collect();
+    let changes: Vec<_> = (0..480)
+        .flat_map(|i| {
+            let p = f.root.join(name(i));
+            [(p.with_extension("moved.c"), 1), (p, 2)]
+        })
+        .collect();
+    let refs: Vec<_> = changes.iter().map(|(p, t)| (p.as_path(), *t)).collect();
+    events(&mut l, &refs);
+    wait_found(&mut l, "new_478", 1);
+    wait_found(&mut l, "new_479", 1);
+    wait_found(&mut l, "here_477", 1);
+    wait_found(&mut l, "here_476", 0);
+    // Whole folders, again while they are being indexed.
+    assert_eq!(
+        l.request("cNavLite/rebuildIndex", json!(null)),
+        "rebuilding"
+    );
+    for d in &dirs {
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    let gone: Vec<_> = dirs.iter().map(|d| (d.as_path(), 3)).collect();
+    events(&mut l, &gone);
+    wait_found(&mut l, "new_478", 0);
+    wait_found(&mut l, "always_here", 1);
+    l.shutdown();
+}
